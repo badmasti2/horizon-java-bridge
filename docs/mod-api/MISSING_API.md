@@ -2,6 +2,20 @@
 
 Local engineering notes for **Sodium Options for Horizon 1.3.4**, covering the custom-client prototype, 1.0–1.3.3 and ongoing standalone work. Last reviewed 2027-01-01. The working target is desktop Horizon 26.4.1, revision `66610a21ef0f07dd79a9c333f58d96a10c3b4186`, Mod API 0.2, mixin processor `4b21053b491513f3991272cca1898e39889de06c`. This document is independent of the release channel and makes no claims about newer revisions.
 
+## Find a limitation
+
+| Area | Where to start |
+| --- | --- |
+| [Loader and versioning](#host-loader-and-versioning) | H01–H04 cover SDK changes, native versus sandboxed hosts and the warning after a failed build. |
+| [Protocol translation](#protocol-and-server-boundaries) | P01 identifies the client connection stages ViaFabricPlus cannot intercept. |
+| [Entity models and packs](#entity-rendering-and-resource-packs) | E01–E06 cover EMF and ETF. E07–E08 cover skin geometry and animated moving blocks. E09–E12 cover pack loading and terrain materials. |
+| [HUD and input](#player-hud-inventory-and-input) | G01–G07 cover riding, the hotbar, dragging, transfers, tooltips, movement and key reset. |
+| [Screens and text](#screens-layout-and-text) | U01–U11 cover menus, shaders, LOD controls, animation, chat, diagnostics and notices. |
+| [Maps and worlds](#maps-data-and-world-lifetime) | W01–W08 cover map rendering and storage, world actions, data packs, saving, statistics and advancements. |
+| [Rendering](#remaining-visual-integrations-and-earlier-native-only-work) | R01–R06 cover fire, particles, item models, light selection and earlier client-only work. |
+| [Open questions](#suspected-gaps-and-outstanding-verification) and [resolved investigations](#resolved-investigations) | S01–S04 track corroboration and remaining uncertainty. |
+| [Native target index](#native-target-index) | Exact method selectors and the mod helper implementing each workaround. |
+
 ## How to read this report
 
 - **Confirmed** means the pinned source, target manifests, a compiler diagnostic or a reproducible in-game check establishes the specific gap. A missing typed Mod API event may still have a working native mixin. A missing prebuilt target means that named function cannot be patched through this SDK.
@@ -9,6 +23,22 @@ Local engineering notes for **Sodium Options for Horizon 1.3.4**, covering the c
 - **Historical** records an older incompatibility, even when the pinned build already resolves it. Unsupported combinations, missing tests and decisions made for the port are not automatically engine defects.
 - Paths are relative to the pinned Horizon repository unless marked **mod**. `client/` means `crates/horizon-client/src/`, `game/` means `crates/horizon-client/src/game/`, `vocab/` means `crates/horizon-mod-vocab/src/` and `optifine/` means `crates/horizon-optifine/src/`. The target index at the end maps local mixins to exact upstream files, symbols, lines and selectors. Native support modules live in the mod's `src/` and are staged by the launcher.
 - The desktop SDK's `functions.json` lists 20,379 patchable functions and 2,649 refused entries. Check the exact key in `functions` and `refused`, then the signature and selected source expression. A type or member in `internals.json` does not make its functions patchable. The vocab declarations in `vocab/hooks/` and `vocab/client/` describe the higher-level API. These are separate compatibility surfaces.
+
+## Versions checked
+
+| Local evidence | Native targets | What changed |
+| --- | ---: | --- |
+| Custom-client prototype | separate tree | Direct renderer access was available in this prototype. See R05 and R06 for limits of moving those changes into an independent package. |
+| 1.0.0, local commit `c41a086` | 5 | Initial overlay for `ee172b7`. Its HUD selector later disappeared. |
+| 1.0.1, compatibility builds | revision-specific | Separate December 29 and 30 builds. Treat the target inventory as a property of each SDK. |
+| 1.1.1, `a4c69fd` | 24 | December 30 baseline, including inventory and HUD work. A later Alt check superseded an earlier fixture. |
+| 1.2.0, `4abbb2f` | 53 | Expanded screen, input and world hooks. |
+| 1.3.0, `c8ff3f1` and archived package | 61 | Individual integration controls and HUD changes. |
+| 1.3.1, `1c3feb8` | 61 | The inventory drag fix changed behavior within an existing hook. Hook counts alone cannot identify compatibility. |
+| 1.3.2 and 1.3.3, archived personal packages | 76 each | Atlas, mount layout, moving models and pack adapters. |
+| 1.3.4, working package | 78 | Two additional targets expose entity rule evaluation and the integrated mob flag. Texture preparation reuses an existing injection. |
+
+Counts refer to entries in the corresponding `horizon-mod.toml`. Old labels describe the evidence available here. They do not imply that later fixes or private packages were published. The numbers in the appendix are for the working revision only.
 
 ## Host, loader and versioning
 
@@ -24,9 +54,9 @@ Local engineering notes for **Sodium Options for Horizon 1.3.4**, covering the c
 
 ### H02 · Native injection granularity — confirmed
 
-**Affected.** Texture rules, animation staging, controls, menus, render layers and any call-site mixin. See `docs/modding/src/concepts/native-route/2-mixins.md`, `4-bridges.md`, `5-support-modules.md` in that directory and `launcher/src/native_mods/culprit.rs`.
+**Affected.** Texture rules, animation staging, controls, menus, render layers and any call-site mixin. See `docs/modding/src/concepts/native-route/2-mixins.md`, `4-bridges.md`, `5-support-modules.md` in that directory and `launcher/src/native_mods/culprit.rs::find` for attribution after build failures.
 
-**Evidence.** In `game/interface/random_textures.rs` the initializer of `seen` includes a closure. A STORE injection returned `E_UNSUPPORTED_CONTROL_FLOW`. Capturing the loop binding `i` returned `E_UNSUPPORTED_LOCAL` because it was not a plain let binding. Raw borrowed local expressions are restricted. An implementation detail visible in the source is not necessarily a legal mixin capture.
+**Evidence.** In `game/interface/random_textures.rs::tick_random_textures` the initializer of `seen` includes a closure. A STORE injection returned `E_UNSUPPORTED_CONTROL_FLOW`. Capturing the loop binding `i` returned `E_UNSUPPORTED_LOCAL` because it was not a plain let binding. Raw borrowed local expressions are restricted. An implementation detail visible in the source is not necessarily a legal mixin capture.
 
 **Workaround and risk.** The current mod intercepts the result of `m.random_textures.due(&textures, id)`, captures plain `id` and a reference to `textures`, then uses `game.mob_index.find`. Reordering the loop or renaming either local can prevent compilation. Call-site interception also needs to preserve the original call exactly once.
 
@@ -34,13 +64,23 @@ Local engineering notes for **Sodium Options for Horizon 1.3.4**, covering the c
 
 ### H03 · Different loader capabilities — confirmed for the inspected hosts
 
-**Affected.** Desktop native menus, rendering, world lifecycle and input integrations. See the native route documentation above, `crates/horizon-mod-wasm/src/`, plus **mod** `android/abi/` and `docs/BUILD.md`.
+**Affected.** Desktop native menus, rendering, world lifecycle and input integrations. For the pinned desktop loaders compare `launcher/src/native_mods.rs::{build,build_installed}` with `crates/horizon-mod-wasm/src/runtime.rs::instantiate_using`. These paths are from the current checkout. The old numbered release is a separate compatibility observation.
 
-**Evidence.** The earlier numbered desktop target v0.2.97 uses the sandboxed WebAssembly route. It cannot load this native patch library. The inspected mobile Horizon 0.4.7 ABI 4 loader uses different entry points and callbacks. Compiling an ARM64 library cannot supply the desktop mixin staging or game module bindings.
+**Evidence.** The earlier numbered desktop target v0.2.97 uses the sandboxed WebAssembly route. It cannot load this native patch library. The inspected mobile Horizon 0.4.7 ABI 4 loader uses different entry points and callbacks. The historical mobile port's **mod** `android/abi/lib.rs::{Host,ModTable,entry}` and `android/lib.rs` implement the `horizon_mod_entry` route from the Android fork's [pinned native ABI source](https://github.com/Rayan-XOO/horizon/blob/4bd82ed45b724f919f1c91c6fa8508906d85d981/crates/horizon-native-abi/src/lib.rs). ABI 4 also describes `horizon_sdk_entry`. These entry points alone cannot supply the desktop mixin staging or game module bindings. The separate mobile SDK route was not validated for the full set of hooks.
 
 **Workaround and risk.** Desktop uses the recommended native revision. The historical mobile build had only its supported HUD and culling controls. Linux and macOS library compilation in 1.3.1 did not verify launcher-injected hooks or gameplay. Do not install the desktop archive as a mobile binary or infer current cross-platform support from those earlier checks.
 
 **Request.** Provide machine-readable capabilities per platform, a portable set of screen/input/entity/pack hooks and a host-side validation command. Keep explicit trust for native code and reject unsupported binaries before loading.
+
+### H04 · A third-party client-side code mod can trigger a world-content warning — confirmed, loss for a specific save unverified
+
+**Affected.** A UI-only mod as well as a mixed package such as this one. The installed manifest says `side = "client"`. After an earlier update failed to compile the mod, the launcher warned about permanently losing blocks and their contents.
+
+**Evidence.** In `crates/horizon-mod-host/src/loading.rs::unrecorded_code_mod_ids` the exclusion requires **both** a built-in package and client side. `client/save/level_mods.rs::{set_unrecorded,recorded_code_mods,write}` write the remaining code IDs into `fml.LoadingModList`. The save also has distinct content and registry records. `launcher/src/worlds.rs::{scan_mods,saved_with}` merge the mod lists and intersect IDs. `launcher/src/native_mods.rs::guard_worlds` uses that intersection when a build fails. `launcher/src/native_mods/fit.rs::{worlds_at_stake_unbuilt,worlds_body}` generates the warning. A match proves the ID was recorded. It does not establish that any placed block, inventory or registry entry in that world depends on it. The in-client check in `client/title/missing_mods.rs::{loses_content,ask_missing_mods}` is a separate decision.
+
+**Workaround and risk.** Keep the matching package and previous native version available, check selection and leave a warned save closed. The personal save was never used as a test. This mod also has data-related behavior, including **mod** `src/soul.rs`. Forcing a built-in flag, editing level records or dismissing an unverified warning could hide real data loss.
+
+**Request.** Record distinct capabilities for presentation, reloadable data and persistent content. Check them against the host's registration ledger. Explain the matched namespace, registry and fallback in the launcher, retaining conservative behavior on unknown or old data. Compare disposable saves with a third-party HUD-only mod, a content mod with a real stored item and a mod using `without_mod` replacements. Trigger an incompatible update for each without opening a real player's save.
 
 ## Protocol and server boundaries
 
@@ -70,7 +110,9 @@ Local engineering notes for **Sodium Options for Horizon 1.3.4**, covering the c
 
 ### E02 · Animation expressions cannot inspect arbitrary entity tags — confirmed, bounded workaround
 
-**Affected.** EMF `nbt(path, test)`, including nested paths and model animations. In `optifine/cem/expr.rs` the parser recognizes the call but produces zero. `client/mobs/cem_anim.rs::Animation::run` and `params` bind a fixed variable layout. `client/mobs/cem.rs::rule_index` and `nbt_matches` handle only limited facts. The richer `crates/horizon-client-render/src/cit.rs::entity_nbt_test` is used by the native random entity selector, not the expression evaluator.
+**Affected.** EMF `nbt(path, test)`, including nested paths and model animations.
+
+**Evidence.** In `optifine/cem/expr.rs` the parser recognizes the call but produces zero. `client/mobs/cem_anim.rs::Animation::run` and `params` bind a fixed variable layout. `client/mobs/cem.rs::rule_index` and `nbt_matches` handle only limited facts. The richer `crates/horizon-client-render/src/cit.rs::entity_nbt_test` is used by the native random entity selector, not the expression evaluator.
 
 **Workaround and risk.** **Mod** `src/entity_packs.rs` lowers certain flags to native parameters. For other tests it prepares private numbered models and delegates to the existing NBT selector. In 1.3.4 the adapter takes conditional animations from shared JPM parts only when the parent has no local animation override. It subdivides authored model choices in memory with original order and weights, specializes `rule_index` where the simple evaluator cannot express the author’s conditions, and reserves unused indices. It leaves source files untouched. There are at most three distinct NBT tests, 16 generated models, 64 authored groups and 4 MiB of generated geometry descriptions per family. Unrepresentable combinations retain native selection. A pack with several tests can multiply model geometry, and updates follow selection cadence. A model switching layers may restart animation-local state.
 
@@ -78,7 +120,9 @@ Local engineering notes for **Sodium Options for Horizon 1.3.4**, covering the c
 
 ### E03 · Client receives an incomplete tag view — confirmed for the integrated Silent case
 
-**Affected.** Both EMF and ETF predicates. `game/network/lan/mod.rs::mob_meta_sync` emits the optional name and visibility fields and no-gravity field 5, but skips silent field 4. `game/network/remote_mob_data.rs` understands field 4. `client/entity_nbt/mob_fields.rs::write_living` emits `Silent` only for a silent client mob. `client/mobs/random_textures.rs::choose` reads a client reconstruction through `client/entity_nbt.rs::mob_to_nbt`, not the server save.
+**Affected.** Both EMF and ETF predicates.
+
+**Evidence.** `game/network/lan/mod.rs::mob_meta_sync` emits the optional name and visibility fields and no-gravity field 5, but skips silent field 4. `game/network/remote_mob_data.rs` understands field 4. `client/entity_nbt/mob_fields.rs::write_living` emits `Silent` only for a silent client mob. `client/mobs/random_textures.rs::choose` reads a client reconstruction through `client/entity_nbt.rs::mob_to_nbt`, not the server save.
 
 **Reproduction.** Summon cows with all combinations of `Silent:1b` and a custom name. Compare the server's `data get entity` output with the model's `nbt(Silent,exists:true)` and `nbt(CustomName,exists:true)` results. The two silent server entities initially rendered as non-silent. The same test with charged creepers and names produced four distinct results.
 
@@ -112,7 +156,9 @@ Local engineering notes for **Sodium Options for Horizon 1.3.4**, covering the c
 
 **Evidence.** The stitch notification is a non-cancellable post-publication listener. It cannot alter the input to the bake that already completed. The original per-mob `Seen` and selected family caches are private. The staged resource source and live client selector have separate lifetimes.
 
-**Workaround and risk.** **Mod** `src/mixins/animatica.rs` lets Horizon validate and stage other mods' sprites before `src/animation.rs::stage` overlays files. It guards recursive staging. `vocab/hooks/client_resources_reloaded.rs` reports success after publication, without a transaction handle pairing failed prepares to the winning data. A rule table is prepared during staging and cached selections are invalidated by generation. A failed or superseded reload, multiple simultaneous views or a reload after a mob has traveled can expose stale selection or resampling risks. Normal successful reloads were tested. Failed reloads and multiple windows were not.
+**Workaround and risk.** **Mod** `src/mixins/animatica.rs` lets Horizon validate other mods' sprites before `src/animation.rs::stage` overlays files. It guards recursive staging. An early 1.3.4 implementation published new rule tables during staging. The revised adapter in **mod** `src/lib.rs::{stage_entity_rules,EntityReload::prepare}` uses `vocab/hooks/add_client_reload_listeners.rs`, `vocab/client/client_reload.rs::ClientReloadListener` and `vocab/world/reload.rs::ReloadApply`. A listener can defer its own publication but its file view cannot replace the inputs of the native bake. `vocab/hooks/client_resources_reloaded.rs` is later still and skips startup.
+
+**Lifecycle.** `game/runtime/resource_load.rs::load_resources_with_source` and `game/world/packs/mod.rs::stage_pack` currently stage the overlay and call `game/interface/client_reload/mod.rs::stage_client_reload` on the same loader thread. A thread-local handoff lets each prepared apply own its new table. `apply_client_reload` runs on the owning thread. A focused test verified that dropping a pending apply leaves the old value intact. The isolated client also applied the model and texture rules on startup, through all four EMF/ETF switch combinations and after F3+T. Moving preparation to another worker, skipped listeners during a failed startup, simultaneous windows or resampling after a mob has traveled remain risks. No forced failure on a player's pack or save was used.
 
 **Request.** Supply a transactional resource overlay hook with immutable base, priority, virtual additions and removals, bounded reads, commit and abort notifications, and a client-specific generation token shared by the texture and model selectors. Include a read-only original spawn snapshot.
 
@@ -155,6 +201,26 @@ Local engineering notes for **Sodium Options for Horizon 1.3.4**, covering the c
 **Workaround and risk.** **Mod** `src/menu.rs::apply` marks affected edits on `src/lib.rs::Request`. `src/mixins/controls.rs` requests Horizon's normal reload once for that Apply. It does not rewrite pack files or change the selected list. Horizon can queue the reload while busy. Normal selection-reload failure handling may remove selected resource packs if a broken pack prevents loading. A paused world can show its previous or default selector state until ticks resume. The four EMF/ETF combinations took effect in the same test world without a manual reload.
 
 **Request.** Allow a mod to declare a resource dependency on a setting and request a coalesced re-bake of the current selection. Distinguish a derived-resource refresh from changing packs. Report a transaction ID, successful commit or failure and retain the last working selection after a failed derived refresh. Include paused screens and two rapid Apply actions in coverage.
+
+### E11 · Fusion metadata supports more kinds than the terrain picker — confirmed, partial adapter
+
+**Affected.** Fusion continuous, random and scrolling block textures. Without conversion a face can show the whole tile sheet at once. A valid connection test on the same wall does not detect this.
+
+**Evidence.** `optifine/fusion/texture.rs::Meta::from_mcmeta` parses these variants. In `crates/horizon-client-render/src/fusion.rs`, `connecting_textures` collects metadata but `sheet` matches only `Kind::Connecting`. `FusionTextures::{load,pick}` cannot select a continuous or random cell or advance a scrolling view. The alternative hooks in `vocab/block/face_sprites.rs` register a set of sprites at startup. Workers do not get a resource-loading host, and a winning custom picker skips both native connection passes in `crates/horizon-client-render/src/mesher.rs`.
+
+**Workaround and risk.** **Mod** `src/animation.rs::{stage,fusion_sheet,scroll_frames}` generates in-memory, low-priority repeat and random CTM rules for supported block sheets. `crates/horizon-client-render/src/connected.rs::pick` and `optifine/ctm/connect.rs::{repeat_index,random_index}` do the per-face work. A scrolling window becomes an ordinary timed strip at reload, including pause and reverse timing. The adapter bounds images, staging bytes, frame counts and total tiles and skips conflicting native animation metadata. It intentionally does not overwrite user files. Native position hashing plus seed rotation is deterministic but cannot guarantee Java's exact tile sequence. Sub-textures, per-tile animation, existing CTM precedence, non-block sprites and very large sheets need native handling.
+
+**Request.** Add reload-scoped sheet descriptors beside `Kind::Connecting`, carrying source rectangle, tile grid, orientation, seed and position/axis/face grouping. Let a timed view reference an existing sprite and provide wrap, pause and reverse behavior without expanding every frame. Define precedence against face pickers and authored CTM. Test a two-by-two repeat across a seam, a four-cell seeded sheet, and a 16-by-16 view moving through a 16-by-32 image. The isolated game showed one tile on each face, stable variants and a moving view. Disabling Fusion restored the raw sheets while the unrelated animations and CTM switched independently.
+
+### E12 · Per-sprite emissive and biome materials — confirmed, partial adapter
+
+**Affected.** Fusion pack materials on solid and cutout terrain. The material can exist in a valid resource without reaching the final faces.
+
+**Evidence.** `optifine/fusion/texture.rs::{Base,Meta::parse}` reads `emissive`, `tinting` and `render_type`. In `crates/horizon-client-render/src/fusion.rs::{sheet,FusionTextures::pick}` the selection works from the connection kind and a supplied tint index. It offers no general material result for a plain sprite. `vocab/hooks/register_block_tint_sources.rs` replaces a block's list at startup, before assets are loaded. A pack can use the same block with different face materials. `crates/horizon-client-render/src/mesher.rs` gives the fluid block a particle-only tint, while the water cauldron samples biome water on its model.
+
+**Workaround and risk.** **Mod** `src/animation.rs::fusion_sheet` aliases eligible static sprites to the pack's native emissive suffix without replacing an authored overlay. `crates/horizon-client-render/src/native_emissive.rs::{load_optifine,table}` skips shared layers and has a finite pair budget. The pack limit here is 96 after reserving 32 slots for native requests. A virtual `overlay_fixed` CTM rule uses the same sprite and an appropriate native `tintBlock`. `crates/horizon-client-render/src/connected.rs::pick` selects the overlay. A tint overlay needs another face and can interact with another rule's priority or a custom tint source. Combined materials, existing animation metadata, translucency and nested connection sheets do not have general coverage. No lighting algorithm is changed. In the isolated client the emissive face stayed bright at midnight next to a dark control. Grass and foliage appeared green. Water was initially gray using the fluid block and became blue after using the cauldron's tint source. Switching Fusion off removed all four effects.
+
+**Request.** Expose an atlas-generation-scoped material record keyed by resolved sprite and face, applied after selection. Include a biome resolver, emissive flag, render type and precedence for explicit pack overrides. Test identical-looking adjacent sprites with different emission at night and separate grass, foliage and water faces at noon. Disable the integration and verify that normal lighting and untinted faces return.
 
 ## Player HUD, inventory and input
 
@@ -488,35 +554,39 @@ Local engineering notes for **Sodium Options for Horizon 1.3.4**, covering the c
 
 The following items describe uncertainties. Check for an existing supported route first. They are not prerequisites for shipping an unrelated fix.
 
-### S01 · Missing-mod warning and client-only packages — suspected
-
-**Affected.** Existing saves opened after the earlier native rebuild failed. See `horizon-mod.toml` and `src/soul.rs` in the mod, `game/world/world_session.rs::title_action` and the launcher's native build and world compatibility checks.
-
-**Evidence.** The launcher warned about permanent block or content loss if a world was opened without this package. The warning was not tested by opening the save. The package contains presentation integrations and can also contribute server-side data. The presence of a package ID alone does not prove which world records rely on it. It has not been established that the warning is a false positive.
-
-**Workaround and risk.** Keep the matching package and its previous native build, verify the launcher selection and leave a dependent save closed on warning. Never silence this check or mark the entire package cosmetic by inference. A stale or incomplete manifest can otherwise cause irreversible loss.
-
-**Request and check.** Compare world dependency records for a minimal UI-only test mod and a disposable test mod with persistent content. Report the exact registry namespace, record type and version that requires a package. Provide separate flags for client-only presentation, reloadable data and persistent world content with conservative defaults.
+S01 was the missing-mod warning. Source inspection moved it to H04. Actual loss in a particular world remains unverified.
 
 ### S02 · Client window identity and rollback of staged state — suspected
 
 **Affected.** EMF/ETF rule tables, Atlas memory, mounted HUD, chat and motion when multiple views coexist or a reload fails. See `game/interface/client_reload/mod.rs::apply_client_reload`, `game/world/packs/mod.rs`, `game/native_hooks/shared.rs`, **mod** `src/entity_rules.rs::install`, `src/mount_hud.rs` and `src/motion.rs`.
 
-**Evidence.** Some mod state is thread-local or process-wide, while Horizon resources and HUD passes belong to a window. Successful single-window reloads were verified. Cross-window contamination and failed reload rollback were not reproduced. A mod cache design flaw and host lifecycle coverage must be evaluated separately.
+**Evidence.** Some mod state is thread-local or process-wide, while Horizon resources and HUD passes belong to a window. A staged client listener supports commit or discard for its own state, as detailed in E06. An isolated discard test passed. Cross-window contamination and a host-level failure after atlas staging have not been demonstrated. A mod cache design flaw and host lifecycle coverage must be evaluated separately.
 
 **Workaround and risk.** The mod bounds caches, checks entity identity and resets state on known lifecycle transitions. Thread reuse, a failed prepare and a later successful publication could still mismatch a state snapshot and the screen consuming it.
 
 **Request and check.** Identify a supported opaque view/session token and a last-successful resource generation. If unavailable, attach both to load, apply, abort, close and draw events. Simulate one failed staged reload and verify the previous generation stays in use. Check two independent views without real saves.
 
-### S03 · Automation coverage of physical modifiers — suspected tool limitation, historical
+## Resolved investigations
 
-**Affected.** Shulker tooltip full-preview input, InvMove and drag gestures. See the control client and `vocab/hooks/container_mouse_input_pre.rs`, `screen_key_pressed_pre.rs`, `screen_key_released_pre.rs` and `game/blocks/stations/tooltip.rs::draw_item_tooltip`.
+### S03 · Alt input in the control client — historical, resolved on the pinned SDK
 
-**Evidence.** An older isolated December 29 fixture mapped Shift to Alt to exercise a full tooltip preview. That proved the drawing path in that fixture. It did not prove a physical Alt event or show that the actual game lacked Alt support. The substitution is absent from the delivered mod.
+**Affected.** Shulker Box Tooltip full preview and synthetic modifier checks. See `crates/horizon-ctl/src/main.rs`, `game/runtime/control.rs::key_code`, `crates/horizon-client-input/src/keybinds.rs::{KEYS,key_code}` and `game/blocks/stations/tooltip.rs::draw_item_tooltip`.
 
-**Workaround and risk.** Keep synthetic and physical-input evidence separate. The prior shortcut could mask an input-routing defect. Nothing should remap a user's real keys as a test aid.
+**Evidence.** An older December 29 test mapped Shift to Alt in a temporary fixture. The short control aliases omit Alt. The December 30 parser first checks the game's full key names, which cover both Alt keys. The 1.1.1 disposable survival fixture used `key key.keyboard.left.alt down` on a filled shulker and then `key key.keyboard.left.alt up`. Its screenshots showed the hint change to the full grid with the three stacks in their assigned cells. No replacement key mapping is needed in the shipped package.
 
-**Request and check.** Check the installed control client's key vocabulary, left and right modifiers, chord lifetime and cancellation on focus loss. If coverage is absent, add distinct press, hold, release and an observed-event echo for functional tests.
+**Workaround and risk.** Use full key names. A remapped key tests the drawing code only. An injected chord still does not test operating-system focus, hardware rollover or keyboard layout.
+
+**Request and check.** Document the long-name syntax alongside short names and add a supported-key listing or a diagnostic for unknown aliases. No new gameplay hook is needed for this case.
+
+### S04 · A generic loader warning can accompany working Fusion connections — confirmed diagnostic, remaining model coverage uncertain
+
+**Affected.** Fusion connecting packs, their authors and anyone diagnosing a pack reload. A loader warning alone is insufficient evidence that the connection renderer failed.
+
+**Evidence.** `crates/horizon-assets/src/resolve.rs::resolve_chain` reports an unknown loader for a `fusion:model` block inheriting `minecraft:block/cube_all`. Separately, `optifine/fusion/model.rs::ModelType::of` and `crates/horizon-client-render/src/fusion.rs::FusionTextures::load` read the connecting declaration and use the associated texture metadata. The isolated lapis row displayed distinct left, middle and right tiles despite the warning. With Fusion off the original sheet appeared.
+
+**Workaround and risk.** Preserve the model, loader and warning. Verify the actual tiles. Suppressing the message or stripping the loader can hide unsupported custom geometry or break an independent renderer. The simple inherited cube test makes no claim about other geometry.
+
+**Request and check.** Have a specialized loader declare which parts it consumes. Report the exact fallback, for example that ordinary elements were resolved, connections were handled and custom geometry was unavailable. Test both a known connecting cube and a genuinely unknown model loader.
 
 ## Native target index
 
