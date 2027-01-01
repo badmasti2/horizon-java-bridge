@@ -1,0 +1,604 @@
+# Missing Horizon APIs and integration workarounds
+
+Local engineering notes for **Sodium Options for Horizon 1.3.4**, covering the custom-client prototype, 1.0–1.3.3 and ongoing standalone work. Last reviewed 2027-01-01. The working target is desktop Horizon 26.4.1, revision `66610a21ef0f07dd79a9c333f58d96a10c3b4186`, Mod API 0.2, mixin processor `4b21053b491513f3991272cca1898e39889de06c`. This document is independent of the release channel and makes no claims about newer revisions.
+
+## How to read this report
+
+- **Confirmed** means the pinned source, target manifests, a compiler diagnostic or a reproducible in-game check establishes the specific gap. A missing typed Mod API event may still have a working native mixin. A missing prebuilt target means that named function cannot be patched through this SDK.
+- **Suspected** means a symptom or fragile workaround was observed, but the absence of an equivalent supported route has not been established. The entry says what to check next.
+- **Historical** records an older incompatibility, even when the pinned build already resolves it. Unsupported combinations, missing tests and decisions made for the port are not automatically engine defects.
+- Paths are relative to the pinned Horizon repository unless marked **mod**. `client/` means `crates/horizon-client/src/`, `game/` means `crates/horizon-client/src/game/`, `vocab/` means `crates/horizon-mod-vocab/src/` and `optifine/` means `crates/horizon-optifine/src/`. The target index at the end maps local mixins to exact upstream files, symbols, lines and selectors. Native support modules live in the mod's `src/` and are staged by the launcher.
+- The desktop SDK's `functions.json` lists 20,379 patchable functions and 2,649 refused entries. Check the exact key in `functions` and `refused`, then the signature and selected source expression. A type or member in `internals.json` does not make its functions patchable. The vocab declarations in `vocab/hooks/` and `vocab/client/` describe the higher-level API. These are separate compatibility surfaces.
+
+## Host, loader and versioning
+
+### H01 · Revision-specific native hooks — confirmed, historical and current
+
+**Affected.** All native integrations, particularly Shulker Box Tooltip, AppleSkin, visibility controls and Fancy World Animations. The source archive relies on the exact `[native]` game, Horizon and mixin revisions in **mod** `horizon-mod.toml`.
+
+**Evidence.** Compare the December 24 `ee172b7`, December 29 `fbf1ec3` and December 30 `66610a2` SDK target lists. The first lacks `horizon_client::game::stations::tooltip::Game::draw_item_tooltip` (`game/blocks/stations/tooltip.rs`). Both earlier lists lack `Game::start_scene_occlusion` (`client/game.rs`). Both have a different signature hash for `Game::flush_immediate_meshes` (`game/world/world_update.rs`). A concrete historical example comes from local 1.0.0 commit `c41a086`. Its `menu_overlay` used `MODIFY_ARG` at `self.frame_graph.draw` in `game/interface/hud.rs::hud_into`. The method is still listed in December 30 but its body has zero such call sites. The replacement surrounds `render_frame` instead. Those are target comparisons against today's manifest, not a claim that a single missing function caused every earlier failure.
+
+**Workaround and risk.** Build against a matching SDK and keep the previous version selectable. Checking a function name alone misses argument changes, renamed locals, selector order and moved files. A successful standalone Rust library build does not validate the injected code. Do not suppress the launcher's missing-mod warning or open a dependent save with the mod absent.
+
+**Request.** Publish versioned stable hook IDs and capabilities, a package preflight that checks method shape and selector hit count, and a report distinguishing an unavailable host, incompatible SDK, stale selection and optional functionality. Test the same archive against all three target lists without booting a world.
+
+### H02 · Native injection granularity — confirmed
+
+**Affected.** Texture rules, animation staging, controls, menus, render layers and any call-site mixin. See `docs/modding/src/concepts/native-route/2-mixins.md`, `4-bridges.md`, `5-support-modules.md` in that directory and `launcher/src/native_mods/culprit.rs`.
+
+**Evidence.** In `game/interface/random_textures.rs` the initializer of `seen` includes a closure. A STORE injection returned `E_UNSUPPORTED_CONTROL_FLOW`. Capturing the loop binding `i` returned `E_UNSUPPORTED_LOCAL` because it was not a plain let binding. Raw borrowed local expressions are restricted. An implementation detail visible in the source is not necessarily a legal mixin capture.
+
+**Workaround and risk.** The current mod intercepts the result of `m.random_textures.due(&textures, id)`, captures plain `id` and a reference to `textures`, then uses `game.mob_index.find`. Reordering the loop or renaming either local can prevent compilation. Call-site interception also needs to preserve the original call exactly once.
+
+**Request.** Prefer typed, composable before/after events over widening arbitrary captures. Expose a per-entity choice context with immutable facts and a result sink. Until then, support read-only loop indices and diagnose the exact unsupported expression in preflight.
+
+### H03 · Different loader capabilities — confirmed for the inspected hosts
+
+**Affected.** Desktop native menus, rendering, world lifecycle and input integrations. See the native route documentation above, `crates/horizon-mod-wasm/src/`, plus **mod** `android/abi/` and `docs/BUILD.md`.
+
+**Evidence.** The earlier numbered desktop target v0.2.97 uses the sandboxed WebAssembly route. It cannot load this native patch library. The inspected mobile Horizon 0.4.7 ABI 4 loader uses different entry points and callbacks. Compiling an ARM64 library cannot supply the desktop mixin staging or game module bindings.
+
+**Workaround and risk.** Desktop uses the recommended native revision. The historical mobile build had only its supported HUD and culling controls. Linux and macOS library compilation in 1.3.1 did not verify launcher-injected hooks or gameplay. Do not install the desktop archive as a mobile binary or infer current cross-platform support from those earlier checks.
+
+**Request.** Provide machine-readable capabilities per platform, a portable set of screen/input/entity/pack hooks and a host-side validation command. Keep explicit trust for native code and reject unsupported binaries before loading.
+
+## Protocol and server boundaries
+
+### P01 · ViaFabricPlus — confirmed blocker
+
+**Affected.** Manual per-server version choice, protocol translation, compatibility fixes across login, configuration and play. No ViaFabricPlus entry is shipped.
+
+**Evidence.** `client/net/server_version.rs` implements `Lookup::start`. `crates/horizon-protocol/src/adapter.rs` defines `ServerVersion::from_protocol`, `clientbound_id`, `serverbound_id` and the built-in adapter set. `adapter/session.rs` owns `Session::new` and per-state translation. `packets/handshake.rs` defines the initial intention. No prebuilt replacement target exists for client version lookup, these translators or the packet codec. `vocab/hooks/player_handshake.rs` and `game/modding/native_player_handshake.rs::answer_handshakes` expose an **incoming server** handshake. The received protocol and port are read-only. `vocab/hooks/client_packet_body.rs` and `client_packet_send_body.rs` expose the body after the packet ID in **play**, for observation. The send hook explicitly discards body edits. Interception of a packet at the play layer comes too late for the initial version decision. A host-string edit cannot install a bidirectional client translator.
+
+**Workaround and risk.** Keep Horizon's automatic server support. Advertising another number without matching packet IDs, registry layouts, metadata and state transitions could disconnect the player or misinterpret data. The port never alters authentication, network framing or protocol negotiation.
+
+**Request.** Expose a client connection policy before version selection with server address, detected protocol, user preference and a list of available adapters. Add an explicit versioned adapter registration interface for both directions and each protocol state, with registry mapping, bounded payloads, transfer/reconnect resets and a clean unsupported-version error. Test a supported server, an unsupported version and a reconnect to a different server.
+
+## Entity rendering and resource packs
+
+### E01 · Extended random entity and model predicates — confirmed, working adapter
+
+**Affected.** Entity Texture Features (ETF) and Entity Model Features (EMF). The Java rule set contains conditions for distance, motion, equipment, light, camera/player context, world state and more.
+
+**Evidence.** `optifine/random.rs::Rule::parse` rejects unknown numbered conditions. `client/mobs/random_textures.rs::Choice::due` and `choose` keep the first `Seen` for spawn conditions. `game/interface/random_textures.rs::Game::tick_random_textures` supplies it only once. The prebuilt SDK publishes this game loop and `seen_at`, but no target for `Choice` or `choose`.
+
+**Workaround and risk.** **Mod** `src/entity_packs.rs`, `src/entity_rules.rs` and `src/mixins/entity_rule_matches.rs` translate supported extra tests to private markers inside a copy of the selector's block facts. Existing positive block lists use a veto so that both tests must pass. No world blocks are created. A change re-runs the native chooser with its seed and worn gear. Original spawn facts are kept per entity while that cache is live. The adapter depends on parser semantics and the native recheck interval, normally 20 ticks. It bounds the number of distinct groups. Unknown restrictions must keep a rule from accidentally becoming unconditional.
+
+**Request.** Register typed predicates with explicit spawn, reload, equipment, movement and periodic invalidation. Pass the render entity ID, stable UUID when known, environment, equipment and player context. Keep original conditions immutable. Give model and texture selection the same extension point, scoped to a pack generation and client window.
+
+**Reproduction.** In a disposable world place a normal and a charged mob on stone. Set distinct rules for charged, near, far and low light. Approach, retreat, switch to midnight, return to noon and reload. The control must keep its own texture. The 1.3.4 development check observed the expected changes.
+
+### E02 · Animation expressions cannot inspect arbitrary entity tags — confirmed, bounded workaround
+
+**Affected.** EMF `nbt(path, test)`, including nested paths and model animations. In `optifine/cem/expr.rs` the parser recognizes the call but produces zero. `client/mobs/cem_anim.rs::Animation::run` and `params` bind a fixed variable layout. `client/mobs/cem.rs::rule_index` and `nbt_matches` handle only limited facts. The richer `crates/horizon-client-render/src/cit.rs::entity_nbt_test` is used by the native random entity selector, not the expression evaluator.
+
+**Workaround and risk.** **Mod** `src/entity_packs.rs` lowers certain flags to native parameters. For other tests it prepares private numbered models and delegates to the existing NBT selector. In 1.3.4 the adapter takes conditional animations from shared JPM parts only when the parent has no local animation override. It subdivides authored model choices in memory with original order and weights, specializes `rule_index` where the simple evaluator cannot express the author’s conditions, and reserves unused indices. It leaves source files untouched. There are at most three distinct NBT tests, 16 generated models, 64 authored groups and 4 MiB of generated geometry descriptions per family. Unrepresentable combinations retain native selection. A pack with several tests can multiply model geometry, and updates follow selection cadence. A model switching layers may restart animation-local state.
+
+**Request.** Expose a read-only predicate slot in the compiled expression layout. Compile the path and value once, memoize a bounded snapshot per entity and evaluate against synchronized client facts. Preserve statement order and state across changes. Distinguish missing data from a false match. Test the four combinations of `powered` and `CustomName` on the same model and include an author-supplied variant file.
+
+### E03 · Client receives an incomplete tag view — confirmed for the integrated Silent case
+
+**Affected.** Both EMF and ETF predicates. `game/network/lan/mod.rs::mob_meta_sync` emits the optional name and visibility fields and no-gravity field 5, but skips silent field 4. `game/network/remote_mob_data.rs` understands field 4. `client/entity_nbt/mob_fields.rs::write_living` emits `Silent` only for a silent client mob. `client/mobs/random_textures.rs::choose` reads a client reconstruction through `client/entity_nbt.rs::mob_to_nbt`, not the server save.
+
+**Reproduction.** Summon cows with all combinations of `Silent:1b` and a custom name. Compare the server's `data get entity` output with the model's `nbt(Silent,exists:true)` and `nbt(CustomName,exists:true)` results. The two silent server entities initially rendered as non-silent. The same test with charged creepers and names produced four distinct results.
+
+**Workaround and risk.** **Mod** `src/mixins/local_entity_flags.rs` observes `game/network/lan/mob_states.rs::Later::state` on integrated worlds only. `src/entity_rules.rs::observe_local` maintains a bounded visual cache when a rule needs `Silent`, with entity ID, kind, world name, dimension and tick checks. The four cows and on/off changes passed in a disposable world. Name reuse or a change to sync cadence can invalidate these assumptions. `game/modding/native_entity_data.rs::entity_nbt` serves server-side logic. It does not supply remote client secrets. Unsynchronized remote flags stay unknown.
+
+**Request.** Include the normal silent flag and its reset-to-default in the integrated metadata path. Offer an explicit read-only set of client-visible model facts with availability flags. Do not expose unrestricted server NBT. Check field changes in both directions and entity ID reuse after disconnect.
+
+### E04 · Expression inputs and render outputs — confirmed for the listed inputs
+
+**Affected.** EMF context-sensitive animation and render variables. See `client/mobs/cem_anim.rs::Layout::slot`, `params` and `Animation::run`, plus `optifine/cem/expr.rs`.
+
+**Evidence.** The layout can assign local and global variables and allocate render slots. `HeightAboveGround` and `FluidDepthUp` resolve to zero. `Wet` reads water immersion without testing rainfall. A render variable resolving in the layout does not guarantee that a downstream pass applies it. There is no prebuilt target for the animation parameter loop or its per-part output. The exact unsupported output set is still open.
+
+**Workaround and risk.** The pack adapter keeps assignment order, repairs known spellings and delegates expression evaluation to Horizon. It does not fabricate height, weather or material values. Packs may parse successfully but lose part of their motion or rendering.
+
+**Request.** Populate a render snapshot at extraction with a sampled ground distance, surface depth, exposure to precipitation and context flags. Document supported per-part transform, visibility, material and tint outputs. Offer typed query and write slots so a plug-in can supply a missing value without replacing the evaluator.
+
+### E05 · CEM file discovery, part paths and sprite baking — confirmed
+
+**Affected.** EMF nested and legacy folders, referenced JPM parts, conditional families, custom UVs and transparent sprites. See `client/mobs/cem.rs::CemModels::load` and `load_variants`, `optifine/cem/model.rs::bone`, `Shape::bake` and `optifine/cem/json.rs::Json::parse`.
+
+**Evidence.** Native model discovery and variant loading use particular roots and sibling names. `client/mobs/cem.rs::vanilla_part` removes the baby suffix at its caller but does not give the `villager_no_hat` variant the same `headwear2` and `bodywear` mappings as `villager`. The bake path marks `sprites` unread. A plain deserializer that sorts object keys would change the order of variable assignments.
+
+**Workaround and risk.** **Mod** `src/entity_packs.rs` stages aliases over the merged source, makes Java family fallbacks only if an explicit model is absent, resolves references inside the allowed asset namespace, uses Horizon's ordered JSON tree and translates sprites to UV faces. Row/column strips let alpha cutouts show inner edges. Large, fractional or inflated sprites fall back to perimeter faces. Re-baking boxes costs geometry. A future native sprite implementation could make conversion unnecessary. Original files are never rewritten. The no-hat mappings were tested with Fresh Animations 1.11.3. Its baby villager declares an empty `bodywear` part that the baby layer lacks. Its baby piglin reuses a JPM reading `jacket.ry` without a jacket. Both baby models drew in-game. These two warnings alone do not establish an API defect.
+
+**Request.** Register additional model roots, family and reference resolvers before discovery. Expose an ordered model transformer with a bounded sprite primitive and report unhandled parts per source file. Check nested references, mirrored UVs, a transparent cutout and a pack changing after reload.
+
+### E06 · Identity of spawn facts and resource reloads — confirmed interface gap, failure behavior unverified
+
+**Affected.** ETF, EMF, Animatica, Continuity, Fusion, LambdaBetterGrass and Visuality. Relevant entry points include `game/interface/client_reload/runtime_sprites.rs::stage_runtime_sprites`, `crates/horizon-assets/src/resource_source.rs::ResourceSource`, `vocab/hooks/texture_atlas_stitched.rs` and `client/mobs/random_textures.rs::Choice`.
+
+**Evidence.** The stitch notification is a non-cancellable post-publication listener. It cannot alter the input to the bake that already completed. The original per-mob `Seen` and selected family caches are private. The staged resource source and live client selector have separate lifetimes.
+
+**Workaround and risk.** **Mod** `src/mixins/animatica.rs` lets Horizon validate and stage other mods' sprites before `src/animation.rs::stage` overlays files. It guards recursive staging. `vocab/hooks/client_resources_reloaded.rs` reports success after publication, without a transaction handle pairing failed prepares to the winning data. A rule table is prepared during staging and cached selections are invalidated by generation. A failed or superseded reload, multiple simultaneous views or a reload after a mob has traveled can expose stale selection or resampling risks. Normal successful reloads were tested. Failed reloads and multiple windows were not.
+
+**Request.** Supply a transactional resource overlay hook with immutable base, priority, virtual additions and removals, bounded reads, commit and abort notifications, and a client-specific generation token shared by the texture and model selectors. Include a read-only original spawn snapshot.
+
+### E07 · 3D Skin Layers and first-person arms — confirmed workaround, historical geometry issue
+
+**Affected.** Default or bundled skins, slim arms, outer face seams and first-person sleeves. See `game/network/remote/skins.rs::Game::skin_3d_model_body` and `game/interface/frame_geometry.rs::Game::first_person_arm`.
+
+**Evidence.** A built-in skin may bypass the downloader that populated the working pixel cache. The ordinary arm event cannot provide a fitted replacement for only the outer sleeve after another mod's arm override. In the December 24 implementation some constant-UV side faces were adjacent to the opposite cap edge.
+
+**Workaround and risk.** **Mod** `src/skin_image.rs`, `src/mixins/skin.rs` and `src/mixins/sleeve.rs` seed the existing bounded cache from pack pixels and fit the native extrusion. The first-person path respects existing arm overrides. Assumptions about cap order, cube size, UV conventions and four vertices per polygon are revision-sensitive. Recheck the historical UV repair on every update.
+
+**Request.** Offer a skin-pixels-ready callback for built-in, downloaded and pack skins with reload and invalidation semantics. Provide a typed outer-layer geometry provider per body part that is shared by player rendering, previews and both arms, with slimness and visibility flags.
+
+### E08 · Fancy World Animations — confirmed mesh lifecycle gap
+
+**Affected.** Doors, trapdoors and fence gates. See `game/world/far_terrain_edits.rs::observe_light_edits`, `game/world/world_update.rs::update_world`, `advance_chunk_streaming`, `flush_immediate_meshes` and `game/blocks/moving_pistons.rs::moving_piston_geometry`.
+
+**Evidence.** These blocks normally enter a static section mesh. Drawing an additional moving shape alone leaves the baked shape visible. A block-state notification is earlier than the eventual GPU replacement. Horizon has separate ordinary and immediate mesh paths, and a deferred upload cannot be treated as visible.
+
+**Workaround and risk.** **Mod** `src/world_animations.rs` observes old/new state pairs, suppresses the matching static faces in the uploaded mesh, submits the animated shape through the moving-block geometry path, then dirties the section for the final static mesh. It preserves gameplay state, reverses from the visible angle and accounts for deferred uploads. It limits active swings to 32 and skips new animation batches above 128 light edits. Geometry layout, packed buffers, upload scheduling, neighbor lighting and another mod editing the same faces are dependencies. A final remesh may be needed.
+
+**Request.** Add a client-only transient block model with a per-position mesh exclusion, upload completion token and restored-static callback. Supply baked quads, packed light and tint for both states. Support cancellation, reversal and section unload without changing collision or world data. Check both hinges, vertical halves, reversals and deferred uploads.
+
+### E09 · Animated textures and connected-material filters — confirmed limited interception point
+
+**Affected.** Animatica, Continuity, Fusion and LambdaBetterGrass. See `src/animation.rs` in the mod, `game/interface/render_settings.rs::apply_settings`, `optifine/lib.rs`, `crates/horizon-assets/src/resource_source.rs` and the staging path in E06.
+
+**Evidence.** The native stitch callback exposes finished sprites, not an editable Java animation destination rectangle, CTM rule list or connected-model decision. Native render settings apply several choices through one settings pass. A native setting alone cannot implement an unknown material or blend mode.
+
+**Workaround and risk.** The mod converts supported animation definitions into native animated sprite inputs, filters supported rule files in an in-memory overlay and adjusts the native grass mode during settings application. Limits on decoded dimensions, bytes and frame counts protect pack loading. Unrecognized formats, atlas changes and conflicting pack overlays can fall outside this conversion. No blanket resource-pack parity claim is made.
+
+**Request.** Add pre-stitch animation descriptors with destinations, duration, ordering and interpolation. Provide typed CTM, material and grass policy hooks at model bake with adjacent-state and face information and explicit cache invalidation.
+
+### E10 · Settings applied to already-baked resources — confirmed and reproduced
+
+**Affected.** EMF, ETF, Animatica, Continuity and Fusion. See `game/native_hooks/base.rs::set_setting`, `game/world/packs/mod.rs::{reload_packs,selection_reload_failed}`, `game/interface/debug_keys.rs` and `vocab/hooks/client_resources_reloaded.rs`.
+
+**Evidence.** Saving the boolean alone did not replace active resources. With a conditional cow model visible, disabling EMF marked it disabled on the Mods page and wrote the preference while the old mesh stayed on screen. This is a lifecycle mismatch between a setting and a baked asset. A renderer that already has the old data cannot infer the dependency from a mod's key.
+
+**Workaround and risk.** **Mod** `src/menu.rs::apply` marks affected edits on `src/lib.rs::Request`. `src/mixins/controls.rs` requests Horizon's normal reload once for that Apply. It does not rewrite pack files or change the selected list. Horizon can queue the reload while busy. Normal selection-reload failure handling may remove selected resource packs if a broken pack prevents loading. A paused world can show its previous or default selector state until ticks resume. The four EMF/ETF combinations took effect in the same test world without a manual reload.
+
+**Request.** Allow a mod to declare a resource dependency on a setting and request a coalesced re-bake of the current selection. Distinguish a derived-resource refresh from changing packs. Report a transaction ID, successful commit or failure and retain the last working selection after a failed derived refresh. Include paused screens and two rapid Apply actions in coverage.
+
+## Player HUD, inventory and input
+
+### G01 · Current mount layout across layers — confirmed contract gap
+
+**Affected.** Better Mount HUD, AppleSkin, passive chat, held-item text, action bar, experience, mount hearts, food, air and jump charge. See `vocab/hooks/hud_status_layout.rs`, `health_hud.rs`, `gui_layer_pre.rs`, `gui_layer_post.rs` in that directory and `game/native_hooks/base.rs::native_gui_layer_pre`.
+
+**Evidence.** `HudStatusFacts` and `HudStatusLayout` cover current row decisions. The later layer callbacks do not carry that same layout. The general health override would replace the entire group. Reading cached bounds on a mount or dismount can use the preceding frame and leave a saturation row over horse hearts.
+
+**Workaround and risk.** **Mod** `src/mount_hud.rs::update` shares the current riding heart count with `hides_saturation` and `text_lift` before checking the Better Mount HUD switch. The player can turn off the rearrangement and still get AppleSkin suppression. It asks for food, lifts the mount row when necessary and uses `ContextualBar::next` for the experience/jump choice. `src/motion.rs` separately offsets passive chat and messages. This depends on draw order and a single active HUD. A new mount with different capabilities may need a different rule.
+
+**Request.** Give each HUD pass a view-specific token and resolved rectangles for food, air, hearts, vehicle, contextual bars and text including interpolated jump state. Pass them to post-layer and overlay hooks. Verify first mount frame, fully charged jump, release, immediate dismount and a non-jumping vehicle with and without a health row.
+
+### G02 · Hotbar selection sub-element — confirmed
+
+**Affected.** Smooth Hotbar. See `game/native_hooks/base.rs::native_gui_layer_post` and `vocab/hooks/player_switch_hotbar_slot_pre.rs`, `player_switch_hotbar_slot_post.rs`, `gui_layer_draw.rs` and `slot_highlight_draw.rs`.
+
+**Evidence.** Switch events track selection. A custom GUI layer can draw extra content. The container highlight callback concerns a hovered slot. None gives a transform of the existing hotbar selection sprite independently of the selected item, its cooldowns and native decorations.
+
+**Workaround and risk.** **Mod** `src/motion.rs::hotbar` uses `stock_hotbar_origin` and matches both corners of a six-vertex 24 by 23 selection quad after input. It translates only that quad, skips spectator mode and backs off when missing. Geometry size, vertex order, custom hotbars, GUI rescaling and a second HUD can change or invalidate that match. Changing the active slot on a timer would delay gameplay.
+
+**Request.** Supply a visual selection-rectangle hook with current and previous slot, exact destination, screen identity and frame time. Keep the native hit target, actual slot and wheel behavior synchronous. Test number keys, 8-to-0 wrap and fast reversals while mounted.
+
+### G03 · Shift-drag and slot traversal — confirmed historical failure, cause partly inferred
+
+**Affected.** Mouse Tweaks in the survival hotbar, main grid and open containers. See `vocab/hooks/container_mouse_input_pre.rs`, `screen_mouse_dragged_pre.rs`, `screen_mouse_moved_pre.rs`, `screen_pointer_motion.rs` and `container_click_sent.rs`.
+
+**Evidence.** Real non-creative container input and live menu access are available. Pointer events describe sampled positions and deltas. A drag callback is not a list of all intersected slots. Hover-only events exclude a held button. A sent click can include prediction, with no server acknowledgment. In the earlier build a Shift-click transferred the first stack but continuing across a row did nothing. Event coalescing is one plausible explanation. It was not proved to be the only cause.
+
+**Workaround and risk.** **Mod** `src/mouse_tweaks.rs::{input,sweep,tick}` combines native input with a tick sample, sweeps visible slot rectangles, tracks visited slots and source side, and honors the cursor stack and modifiers. In a chest both inventory rows belong to the player side. In survival inventory they are opposite sides. Native quick-move remains responsible for validity. A skipped curved path cannot be reconstructed exactly. Reordered slots, custom take rules, server corrections or a changed release sequence can cause misses. Creative has a different input path.
+
+**Request.** Expose an ordered gesture stream with a stable menu instance, slot geometry, physical buttons, modifier changes, release/cancel and predicted versus acknowledged state. Provide a bounded native quick-move batch with rejection feedback. Exercise both directions starting on an occupied slot, sparse samples, full destination, recipe book, chest and close-mid-drag.
+
+### G04 · Visual inventory transfers — confirmed
+
+**Affected.** Smooth Swapping and its interaction with Mouse Tweaks. See `vocab/hooks/container_click_sent.rs`, `menu_slot_changed.rs` and `game/interface/inventory_slots.rs::{draw_item_icon,draw_item_decorations}`.
+
+**Evidence.** A blockless mod menu slot event is scoped to that menu. A predicted client change does not identify the surviving visual source, target, split, merge or correction for every native container. Icon and count are submitted separately.
+
+**Workaround and risk.** **Mod** `src/transfers.rs` compares before/after stack deltas, pairs compatible stacks and translates item and decoration draw paths together. It does not postpone the transaction. The animation duration is configurable. Equal stacks moving simultaneously can have several valid pairings. A server rollback or independent change to one draw path can make an item appear to jump or detach the count.
+
+**Request.** Report a presentation-only transfer list with the menu generation, confirmed or corrected transaction ID, source and destination coordinates, stack fingerprint, count and split semantics. Give icon, count and durability a common draw transform with a cancellation path.
+
+### G05 · Interactive container tooltip — confirmed, older target unavailable
+
+**Affected.** ShulkerBoxTooltip and coexistence with food information. See `vocab/hooks/item_tooltip.rs`, `menu_screen_tooltip.rs` and `game/blocks/stations/tooltip.rs::draw_item_tooltip`. See H01 for the December 24 target set.
+
+**Evidence.** The general item tooltip event edits text lines. A menu-specific tooltip does not cover every native item surface. A clickable or locked, nested 27-slot component needs measured layout, item rendering, clipping and a cursor route, including when the cursor has left the parent slot.
+
+**Workaround and risk.** **Mod** `src/containers.rs::{begin,tooltip,draw}` reads the existing component without inventory writes, draws a grid, holds its anchor and handles compact, full and locked presentation. The mixin uses the native tooltip draw point. Layout changes, a replaced font, custom components, multiple tooltips or recursion into another container can invalidate offsets. A remote stack only reveals components synchronized by the server.
+
+**Request.** Add a measured tooltip component API with item-icon and decoration primitives, clamped placement, parent stack identity, focus, hover, lock/unlock and a bounded child-tooltip context. Support inventory, recipe book, creative and other vanilla item surfaces. Keep component access read-only.
+
+### G06 · Movement with a focused screen — confirmed adaptation
+
+**Affected.** InvMove and transparent inventory backgrounds. See `game/native_hooks/movement_input.rs::mod_movement_keys`, `game/interface/screen_backgrounds.rs::render_transparent_background`, `vocab/hooks/screen_action_pre.rs` and `screen_transparent_background.rs`.
+
+**Evidence.** Screen action interception and background drawing are separate from the gameplay decision about which held movement keys survive an open screen. A key event alone cannot reconstruct a key held before the screen opened or guarantee that a search field did not consume it.
+
+**Workaround and risk.** **Mod** `src/mixins/inventory_movement.rs` and `inventory_background.rs` adapt the two decisions separately. Focus checks and screen classification have to follow Horizon. New screens, interactive overlays and a controller can change focus semantics. Server-side movement rules still apply.
+
+**Request.** Expose an opt-in, per-screen movement policy after text and modal focus resolution, including the actual held-input snapshot and loss-of-focus cleanup. Expose a separate dimming policy. Preserve native defaults whenever a listener abstains.
+
+### G07 · Vetoing Reset Keys — confirmed
+
+**Affected.** Confirm Reset Keys. See `game/interface/options.rs::{options_mouse,options_key}`, `vocab/hooks/screen_widgets.rs`, `screen_controls.rs` and `screen_action_pre.rs`.
+
+**Evidence.** The control presentation snapshot follows rendering. An activation can follow a focus change before the next snapshot. Keyboard/controller actions are semantic at the screen level but do not identify a reset-all operation across every input route. Responding after activation loses the previous key bindings.
+
+**Workaround and risk.** **Mod** `src/key_guard.rs::intercept` plus `reset_mouse` and `reset_key` suspend the bulk operation and ask for confirmation. The fallback recognizes the footer in GUI coordinates to avoid matching translated labels. Changes to footer geometry, binding capture or controller dispatch can bypass or misidentify it.
+
+**Request.** Add a single cancellable `before_reset_all_keybindings` at the command boundary with a one-shot continuation, current binding generation and initiating screen. Route mouse, keyboard, controller and accessibility activation through it. Test Enter in the same frame as a focus change, Cancel and an individual binding reset.
+
+## Screens, layout and text
+
+### U01 · Reflowing the title, pause and Options controls — confirmed
+
+**Affected.** Mod Menu, the Options shortcut for Distant Horizons, the native settings return path, video settings and the title and pause buttons. See `vocab/hooks/screen_widgets.rs`, `screen_widget_click.rs`, `screen_controls.rs`, `screen_render_stages.rs`, `screen_opening.rs` and `game/interface/screens.rs::pause_layout_for`.
+
+**Evidence.** Added buttons are overlaid. A registered control gets presentation metadata after rendering. A screen replacement can cancel the underlying screen. The pause layout still returns four icon positions. Appending a fifth control does not recenter the other four, move hitboxes or enter the native focus order. Historical results included a floating upper-left Mods button, an extra full-width title row and the LOD shortcut beside the wrong row.
+
+**Workaround and risk.** **Mod** `src/mixins/pause_row.rs` shifts the common four-icon layout by 12 GUI units when Mod Menu is enabled. The screen hooks provide the fifth 20-unit icon with the same 4-unit gap. `src/menu.rs`, `src/mods.rs` and `src/lib.rs` coordinate custom screens, shortcuts and return paths. Hardcoded widths and priorities depend on surrounding controls, UI scale and input ordering. Adding a second mod that reflows the same row can break alignment. Title artwork and branding are a separate asset decision.
+
+**Request.** Expose stable native control IDs, semantic rows and an insertion/removal/reorder phase before layout. Return a shared drawing, hit-test, keyboard, controller and accessibility layout. Test a five-icon row from singleplayer and multiplayer, translated labels, window resize and returning to the originating screen.
+
+### U02 · Atomic settings changes and overlay scope — confirmed
+
+**Affected.** Sodium-style Apply/Undo, Reese's Sodium Options, Sodium Extra, render and LOD settings and entry to Horizon-specific pages. See `vocab/hooks/client_options.rs`, `game/native_hooks/client_options.rs`, `game/interface/options.rs::handle_option_events` and `client/game.rs::render_frame`.
+
+**Evidence.** `ClientHost::set_client_option` validates one supported preference at a time. The standard preference snapshots do not expose every Horizon-specific key with page, bounds, dependencies, dirty flags, reload cost and common Apply operation. The screen hooks do not scope all platform diagnostics to gameplay. Toggling a persistent overlay preference to suppress it in a menu would change saved settings.
+
+**Workaround and risk.** **Mod** `src/mixins/controls.rs` drains a UI request at frame entry, validates a staged settings copy and forwards events through Horizon's existing option path. `src/overlay_state.rs` saves and restores a display override around rendering. This depends on serialized keys, the order of menu transitions and a matching render exit. A new field, earlier return, changed validation or simultaneous view can make cached data stale.
+
+**Request.** Publish a typed discoverable option catalogue, constraints, a batch validation/apply result with per-key errors and a screen-local overlay suppression flag. Expose navigation by page ID with a return token. Keep platform-specific renderers out of menu extensions.
+
+### U03 · Installed mod details and per-integration state — confirmed distinction
+
+**Affected.** Mod Menu's installed list, switches, authors, images, configuration, links and discovery of newly added mods. See `game/interface/options.rs`, `client/game.rs::render_frame`, `vocab/hooks/screen_files_dropped.rs` and **mod** `src/mixins/controls.rs` where the client reads `game.settings.mods` and native settings.
+
+**Evidence.** The host loads one native package for all bundled integrations. Its native manifest and the active installation list do not describe each logical integration as an independent loader entry. Receiving a file-drop event also does not constitute native build, permission or activation. Source metadata and config pages can be missing for external mods.
+
+**Workaround and risk.** **Mod** `src/catalog.rs` and `src/mods.rs` combine package information with internal descriptions and switch state. External entries with no custom page retain their available native actions. An internal switch can restore default behavior while the compiled hook remains installed. Treating these entries as separately loadable packages, adding arbitrary trusted code from a drop, or inferring package version from a display name would be incorrect.
+
+**Request.** Provide a stable read-only installation catalogue with loaded versus installed state, identity, provenance, icon, configuration endpoint and optional child features. Native install/rebuild should be a separate launcher-mediated action preserving the trust prompt. Re-query on changes.
+
+### U04 · Iris pack presentation versus execution — confirmed scope boundary
+
+**Affected.** Iris-style Shader Packs selection, preview, file drop, Apply/Cancel and per-pack settings. See `crates/horizon-client-render/src/shader_pack_list.rs::scan`, `game/native_hooks/client_options.rs::shader_pack_active`, `game/interface/options.rs::handle_option_events`, `vocab/hooks/shader_params.rs` and `screen_files_dropped.rs`.
+
+**Evidence.** Horizon supports its native packs and its own implementation of the shaders-directory format. Shader parameter slots for a mod's WGSL pack do not register an Iris runtime or expose a transactional pack browser. A file extension cannot establish compatibility with a Java pack's full pipeline. Earlier routing opened Horizon's browser instead of the requested selector.
+
+**Workaround and risk.** **Mod** `src/iris.rs::{copy_shader,import_shader,choose_shader}` stages the selection. `src/mixins/controls.rs` checks `horizon_shader_api::Pack::read_manifest` or `horizon_shaders::Pack::open`, rescans, calls `pick_shader_pack` and processes option events. The file copy rejects links, invalid names and overwrite. Parsing alone cannot guarantee a successful shader compile. Preview and settings capabilities still follow Horizon.
+
+**Request.** Offer a client pack service with stable IDs, format and pass capabilities, validated import, option tree, reversible preview, async compile result and current selection change events. Include an explicit unsupported-feature diagnostic. Do not mark a pack active just because it was selected in a list.
+
+### U05 · Distant Horizons controls versus native LOD — confirmed scope boundary
+
+**Affected.** The existing Distant Horizons screen. See `game/interface/options.rs::handle_option_events`, `game/world/world_update.rs::advance_chunk_streaming`, `vocab/hooks/client_options.rs` and **mod** `src/lod.rs`.
+
+**Evidence.** The native renderer supplies distance, detail, workers, disk cache and zoom choices. These are not equivalent to every named Java generation plan or its progress display. The general worker setting affects more than LOD. A Java preset does not establish a one-to-one mapping to native tiers.
+
+**Workaround and risk.** The existing screen binds native values, including `g.lodDistance`, `g.farDetail`, `g.workers` and global cloud state. The generation plan and progress rows report the available behavior. They do not start a second generator. A native limit, tier change or global worker policy can affect the correspondence. No replacement LOD system was requested.
+
+**Request.** Advertise LOD capabilities and numeric bounds, native preset IDs, independent scheduling if available, active task counters and progress. Unsupported controls should be explicitly read-only. Keep Horizon responsible for world generation and caches.
+
+### U06 · Screen transforms, transitions and scrolling — confirmed
+
+**Affected.** EaseGUI, Smooth Scrolling Refurbished, chat input and the mod's own scrollable lists. See `game/native_hooks/shared.rs::{screen_render_begin,screen_render_end}`, `game/native_hooks/base.rs::native_screen_mouse_scrolled_pre`, `vocab/hooks/screen_render_stages.rs` and `screen_mouse_scrolled_pre.rs`.
+
+**Evidence.** Screen pre/post and wheel cancellation exist. They do not expose a shared transform and clip stack for existing content plus input, or the current logical scroll range, target, step and re-layout for every native list. The same wheel also reaches sliders, containers and controller input.
+
+**Workaround and risk.** **Mod** `src/motion.rs::{begin,finish,wheel,move_list}` bounds its edits to the current batch, identifies known lists and interpolates movement at frame entry. It declines canceled events, fine movement, control-modified scrolling and pad-stick input where appropriate. The fallback depends on list identification, layout timing, native clipping and draw order. An unsupported list must retain its own behavior.
+
+**Request.** Provide a per-screen presentation transform with automatic pointer inversion and clipping, and a target-based scroll interface with units, viewport, content extent, current value, focus reveal, cancellation and reduced-motion behavior. Verify hit testing while lists are still moving.
+
+### U07 · Chat identity, wrapping and animation — confirmed, ambiguous senders remain
+
+**Affected.** Chat Heads and ChatAnimation. See `vocab/hooks/client_chat_received.rs`, `client_chat_display.rs`, `customize_chat_overlay.rs`, `crates/horizon-client-render/src/chat.rs::Chat::add_lines` and `game/interface/chat.rs::{draw_chat,draw_chat_screen}`.
+
+**Evidence.** The receive event has a sender UUID for real player messages. Disguised and system senders can be nil. The retained display event offers ID, displayed text and styling, while the overlay event positions chat as a whole. A final wrapped line does not supply a reliable structured sender, inline-player insertion anchor and animation bounds together. Re-parsing formatted text can insert a head inside a rank or bracket.
+
+**Workaround and risk.** **Mod** `src/mixins/name_icons.rs` finds the name span for identity, prefers player hover data and prepends an inline player object before the entire message. It avoids inserting twice. `src/motion.rs` applies matching progress to a glyph and its shadow and keeps focused chat aligned with native input. Server-specific nicknames, repeated messages, inline components, non-player text and newly added wrap paths can defeat inference.
+
+**Request.** Preserve optional verified sender metadata per retained message ID. Offer a pre-wrap inline decoration slot and post-layout line runs with age, bounds and matching input transforms. Keep presentation distinct from signed content, log and history. Test a rank prefix, a translation, wrapped links and a disguised system line with no sender.
+
+### U08 · Chat history lifetime — confirmed
+
+**Affected.** More Chat History. See `vocab/hooks/chat_history_capacity.rs`, `game/native_hooks/client_services.rs::native_chat_history_capacity` and `crates/horizon-client-render/src/chat.rs::Chat::push_message`.
+
+**Evidence.** The hook is queried at startup and limits retained messages, wrapped lines and submitted history together to 100–16,384. The persisted command log is separate. A newly created chat instance can lack the original capacity. Editing a switch cannot restore already discarded messages.
+
+**Workaround and risk.** **Mod** `src/mixins/history_default.rs` supplies a missing capacity on a fresh chat before adding a message. Initializing a new chat and resizing a populated chat are distinct operations. A changed constructor, another capacity provider or a live setting change can affect the result.
+
+**Request.** Store the resolved policy centrally, inherit it when constructing a chat and expose a bounded resize notification with an explicit eviction policy. Separate visible backlog from persisted command history.
+
+### U09 · BetterF3 overlay, server samples and crowding — confirmed
+
+**Affected.** BetterF3 columns, modules, hotkeys, debug crosshair, scoreboard and boss-bar overlap. See `vocab/hooks/register_debug_entries.rs`, `debug_entry_lines.rs`, `game/interface/debug_keys.rs::{draw_debug_overlay_under,debug_key,debug_crosshair}`, `game/interface/debug_lines.rs::server_debug_lines`, `game/mobs/dragon.rs::draw_boss_bars` and `game/interface/scoreboard/mod.rs::draw_scoreboard`.
+
+**Evidence.** Debug entry hooks add lines to Horizon's layout. They do not convey ownership of both columns, all native diagnostics, the shared key state and competing HUD bounds. Java VM and Java renderer diagnostics have no direct Rust equivalents. A restricted server view must continue to withhold disallowed facts.
+
+**Workaround and risk.** **Mod** `src/debug_view.rs` and `src/better_f3.rs` collect permitted native diagnostics while visible, sample additional local server data when it is already available, and measure columns in GUI units. The separate mixins in the index coordinate suppression and crosshair state. Locale, font, GUI scale, reduced information mode, a missing server sample or a changed debug shortcut can affect results. Java-only fields are not meaningful native measurements.
+
+**Request.** Supply a versioned, permission-filtered debug snapshot with availability per field, a two-column layout owner, explicit geometry reservations for sidebars and bars and a key-state event. Test narrow windows, GUI scale changes, hidden HUD and reduced-debug servers.
+
+### U10 · Status icons and toast presentation — confirmed
+
+**Affected.** Status Effect Bars and Fancy Toasts. See `game/items/potions.rs::{draw_effect_icons,draw_inventory_effects}`, `game/interface/advancements/mod.rs::{draw_toast,add_advancement_toast}`, `vocab/hooks/gather_effect_screen_tooltips.rs` and `toast_add.rs`.
+
+**Evidence.** Effect tooltips are separate from the placement of each icon. A toast can be canceled or edited at enqueue time, before allocation and sound. That event does not provide the final animated rectangle, texture layers and per-card timing of a native advancement.
+
+**Workaround and risk.** **Mod** `src/effect_bars.rs` and the `effect_hud` and `effect_inventory` mixins resolve both icon layouts. `advancement_card` and `advancement_chime` handle drawing and sound separately. A changed icon sequence, hidden effect, recipe card, replacement queue or repeated notification can separate a timer or sound from its card.
+
+**Request.** Expose resolved effect icon rectangles with stable effect IDs, amplifier, remaining and initial duration and infinite-state flags. Provide a toast presentation callback after placement carrying progress, kind, one-shot sound policy and bounds without transferring queue ownership.
+
+### U11 · Remove Reloading Screen — confirmed presentation boundary
+
+**Affected.** RRLS progress and background display. See `vocab/hooks/reload_overlay.rs`, `reload_overlay_v2.rs`, `loading_overlay_style.rs` and `client_resources_reloaded.rs`.
+
+**Evidence.** An active reload overlay can be canceled or replaced. The v2 replacement runs first. The style event also recognizes startup. None of these presentation choices makes initial loading, shader compilation, renderer synchronization or resource publication nonblocking.
+
+**Workaround and risk.** **Mod** `src/lib.rs::reload_overlay` can suppress the branded runtime overlay and draw optional progress while normal loading continues. Another replacement may win, and a blocking upload may leave the last frame displayed. Suppressing failures or bypassing native readiness checks would be unsafe.
+
+**Request.** Provide a stage-specific readiness and progress API with a safe-to-draw flag, cancellation reason, commit/failure notification and explicit startup coverage. Keep failure messages and the previous valid resources available until publication succeeds.
+
+## Maps, data and world lifetime
+
+### W01 · Loaded terrain and persistent map tiles — confirmed interface gap
+
+**Affected.** Xaero-style Minimap, World Map, cave cuts, terrain shading, biome tint and remembering explored terrain. See `vocab/hooks/minimap.rs`, `map_color.rs`, `map_decorations.rs`, `crates/horizon-client-render/src/minimap.rs` and `game/world/world_update.rs::update_world`.
+
+**Evidence.** The normal extra composes a local 128 by 128 map from chunk columns. A minimap declaration does not provide a scrollable persistent tile store, cave levels or the dirty column stream used by the native mapper. Map item coloring is an authoritative map update operation. A decoration is for a map being drawn. Neither is a history of explored terrain.
+
+**Workaround and risk.** **Mod** `src/atlas/bridge.rs::{frame,scan,scan_tile,layer_averages}` adapts Horizon Atlas to the currently available client chunks and loaded block facts. It stores its own explored image data. No hidden remote chunks are requested. Native color table changes, resource-pack reloads and nonstandard dimensions can change appearance. The store is specific to this implementation. Java save-file interoperability is unverified.
+
+**Request.** Expose a client-only map-column snapshot with biome, height, water depth, native color, optional vertical cut and dirty-region generation ID. Deliver load, unload and invalidation notifications in bounded batches. Make any server visibility policy explicit and authoritative.
+
+### W02 · Dynamic image ownership and in-world markers — confirmed workaround
+
+**Affected.** Both maps, zoomed tiles, skin markers, waypoint icons and camera alignment. See `game/blocks/maps/mod.rs::map_texture`, `game/native_hooks/render_gui_post.rs::native_render_gui_post`, `game/native_hooks/shared.rs::native_camera_pose_now` and `vocab/hooks/render_gui_post.rs`.
+
+**Evidence.** GUI drawing and a native minimap are available. The implementation needs many independently updated images, clipped, scaled and sometimes rotated, with a valid handle across eviction and resource reload. The normal map-item slot allocator serves game maps too. A single overlay position is insufficient for projecting world markers.
+
+**Workaround and risk.** **Mod** `src/atlas/bridge.rs::{slot_for,upload,upload_minimap,upload_map_tiles,upload_faces,hud}` uses `game.maps.slots.show/claim`, removes evicted IDs from its own image table, and queues 128 by 128 `font::Patch` uploads in `game.map_patches`. The `atlas_camera` mixin reads the current pose. Slot reuse, atlas dimensions, UV changes, multiple views, resource resets or unrelated held-map churn may invalidate an image. An alternate drawing primitive alone would not fix ownership.
+
+**Request.** Provide mod-owned, bounded image handles with region updates, eviction notifications and a resource-generation lifetime. Supply the same frame's viewport, interpolated camera, projection and clip stack. Check holding a real map through minimap and fullscreen map updates and an intervening F3+T.
+
+### W03 · Stable world identity and fullscreen map input — confirmed dependence, collision risk suspected
+
+**Affected.** World and dimension separation, waypoint storage, map hotkeys, panel navigation and mouse capture. See `game/native_hooks/input_key.rs::native_input_key`, `game/native_hooks/base.rs` screen callbacks, `game/world/world_session.rs::title_action`, and the `atlas_*` index entries.
+
+**Evidence.** No single identity used by this integration stays available across the local icon capture, title transition, remote session and map overlay. A display name or host string can change independently of a world. Overlay drawing, keys, characters, drag, wheel and release are delivered separately.
+
+**Workaround and risk.** **Mod** `src/atlas/bridge.rs::world_key` uses the local save folder when available, the retained local key or integrated world name, and the normalized remote address for servers. The map tracks dimension separately. Modal input uses the native pre-hooks. A renamed folder, replaced world, proxy hosting multiple worlds at one address or lost focus may select stale data. These are risk cases, not observed save corruption.
+
+**Request.** Provide an opaque local world ID, client session identity, server-approved optional remote world discriminator and dimension key with explicit invalidation. Add a fullscreen in-world screen lifetime with input capture, cancellation and safe focus restoration. Avoid putting account identifiers or server addresses in user-visible filenames.
+
+### W04 · Favorites in filtered world and server rows — confirmed
+
+**Affected.** Cherished Worlds, star controls, selection and confirmation. See `client/title.rs::{list_worlds,world_list,world_row_at,select_world_at}`, `game/native_hooks/shared.rs::decide_screen` and `vocab/hooks/screen_controls.rs`.
+
+**Evidence.** The title UI owns the filtered row list and scroll offset. The exposed selection hit test changes selection. Top-level screen controls do not supply a read-only, clipped rectangle and stable identity for each visible world and server row. The displayed row index can change after a search or a sort.
+
+**Workaround and risk.** **Mod** `src/world_lists.rs::{request,scroll,tick}` obtains the visible boundary using native hit testing and restores selection. `src/world_menu.rs` draws the stars and stores favorites separately using folder or server keys. A new row height, filtering rule, side effect on selection or renamed entry can offset a star or orphan a favorite.
+
+**Request.** Publish visible-row descriptors after filtering, with stable IDs, clipped bounds, read-only hit tests and a supported slot for actions. Let a mod propose a stable pin sort without replacing list ownership. Verify a filtered, scrolled list and selection after renaming.
+
+### W05 · Recoverable deletion with lock ownership — confirmed
+
+**Affected.** Delete Worlds to Trash, favorite protection and the title list. See `client/title.rs::confirm_delete`, `client/title/world_management.rs::validate_world_folder`, `game/native_hooks/shared.rs::decide_screen` and `vocab/hooks/screen_opening.rs`.
+
+**Evidence.** A screen transition does not hand out a validated, exclusive world operation or an alternate move-to-trash destination. By the time deletion is complete it is too late to preserve the contents. Windows can refuse folder renames while a session lock is open.
+
+**Workaround and risk.** **Mod** `src/world_lists.rs::{move_world,trash}` rechecks the listed world and path, checks the lock, verifies a real sibling directory and uses a rename into `world-trash`. This is a local recovery folder. It deliberately does not copy then delete on failure. Cross-volume moves fail. There is a small check-to-move interval and OS lock behavior varies. No live saves were used to test this update.
+
+**Request.** Add a cancellable delete request carrying a stable world handle, validation and lock ownership. Give the host a reversible same-volume move action, collision handling, undo metadata and explicit failure result. Refresh the list only after success. Reject a busy, moved or symlinked target.
+
+### W06 · Shared data-pack picker and reopening a world — confirmed
+
+**Affected.** Simple Datapacks. See `vocab/hooks/add_pack_finders.rs`, `data_pack_files.rs`, `game/modding/pack_finders/mod.rs::data_packs` and `game/world/world_session.rs::title_action`.
+
+**Evidence.** Extra repository sources and data-table contribution exist. A selection in the create-world UI must resolve to the same source when opening an existing world. Discovery of resource overlays and data overlays follows different metadata. A folder full of unrelated ZIPs is not a valid list of data packs. Ordinary file-prefixed entries can be auto-enabled.
+
+**Workaround and risk.** **Mod** `src/shared_packs.rs::{folders,available,add,list}` reuses the pack browser, checks for a data namespace, evaluates overlays using the data pack format, gives sources separate IDs and supplies them to picker and repository. Moving an external file, duplicate names, a changed prefix convention or provider order can cause missing or different data on reopen.
+
+**Request.** Offer one registered opt-in data-pack provider used by both picker and loader, with stable source IDs, display metadata, validation, priority, missing-file recovery and a supported copy-into-world option. Test an unrelated ZIP, disabled pack, overlay and reopening after restart.
+
+### W07 · Returning to title before a save finishes — confirmed
+
+**Affected.** FastQuit. See `game/network/remote/connection.rs::leave_server_with`, `game/world/saving.rs::{begin_closing_save,poll_closing_save}`, `game/world/world_session.rs::title_action`, `vocab/hooks/closing_save_screen_draw.rs` and `level_save.rs`.
+
+**Evidence.** A closing-screen override changes what is drawn. A server level-save event reports a dimension being saved, including autosaves. Neither provides ownership of the integrated server's completion, lock, error propagation and mandatory join before shutdown or another world opens.
+
+**Workaround and risk.** **Mod** `src/fast_quit.rs::{leave,poll,wait}` retains the integrated server owner, lets it finish on its existing thread, restores ownership on failed leave and waits at the next play/quit boundary. It never treats a visible title as proof of a completed write. The implementation assumes a single closing owner per thread. New shutdown routes, an emergency save, a second world window or process termination can defeat that assumption.
+
+**Request.** Expose a host-owned closing job and completion handle with progress, error, retry, world identity and a host-enforced join before conflicting operations or exit. Include an option to return to title during the job without relinquishing save safety.
+
+### W08 · Statistics and advancement presentation — confirmed
+
+**Affected.** Better Statistics Screen and Better Advancements. See `game/interface/stats_screen.rs::draw_stats`, `game/interface/advancements_screen.rs::{draw_advancements,advancements_mouse,adv_scroll_by,advancements_scroll}`, `vocab/hooks/player_stat_award.rs` and `player_advancement_done.rs`.
+
+**Evidence.** A stat award or advancement completion is incremental and can be server-side. It does not convey the entire current client view, translated display names, visible tree, progress, server-selected tab, tooltip bounds or an editable camera. Replacing only the drawing would leave native mouse, pan and zoom operating in the old coordinate system.
+
+**Workaround and risk.** **Mod** `src/stats_view.rs` uses Horizon's live statistics and a bounded, separate local JSON viewer. `src/advancement_tree.rs` uses Horizon's visible tree and native tab notifications while translating drawing and pointer actions together. File-schema changes, asynchronous updates, hidden nodes and new input paths can desynchronize the presentation. A local file view does not change server progress.
+
+**Request.** Expose read-only client snapshots with revision, localization keys, progress and visibility. Supply an action for selecting a tab with the normal network notification, and allow a panel to own its camera, pointer transformation and tooltip layout. Honor server-hidden data.
+
+## Remaining visual integrations and earlier native-only work
+
+### R01 · Source of fire and its material — confirmed
+
+**Affected.** Soul Fire'd on mobs, local and remote players, drops, projectiles, inventory preview and first-person flames. See `vocab/hooks/render_entity_flames_pre.rs`, `entity_leave_level.rs::living_incoming_damage`, `enchant_effect_v2.rs`, `game/interface/frame_geometry.rs`, `game/interface/perspective.rs::player_preview_quads_no_cull`, `game/items/projectile_spawned.rs::on_projectile_spawned` and the seven `blue_*` targets in the index.
+
+**Evidence.** The flames pre-hook can cancel a given entity's flames. It does not select replacement UVs or preserve the ignition source throughout burning. Entity fire, first-person effects and inventory preview are drawn by different functions. A client's settings have no authority over another server's damage rules or enchantment registry.
+
+**Workaround and risk.** **Mod** `src/soul.rs` remembers active entity IDs during play, clears extinguished entries, uses native damage and data-pack hooks on an authoritative host and selects visual replacements per draw path. It does not add save-format fields. Reconnecting, ID reuse, multiple dimensions and unsynchronized causes can lose or misattribute the visual. Server-side enchantment changes require a data reload and a supporting server.
+
+**Request.** Attach an optional synchronized ignition cause and burn style to the entity state with lifecycle clearing and a namespaced flame-material choice shared by all presentations. Keep damage, enchantment resolution and synchronization server-owned.
+
+### R02 · Particle context and emitter placement — confirmed adaptation
+
+**Affected.** Visuality's ambient particles, weather effects, water, equipment and entity effects. See `vocab/hooks/block_animate_tick.rs`, `client_particle_added.rs`, `register_particle_providers.rs`, `game/interface/render_tick.rs::tick_particle_spawns` and `game/native_hooks/block_animate_tick.rs::fire_block_animate_picks`.
+
+**Evidence.** The block event is per random display pick. The vector of picks is conditional on listeners. Registered particle implementations and a callback for already-created particles do not by themselves expose that batch with the client world and renderer context needed for terrain-aware orientation.
+
+**Workaround and risk.** **Mod** `src/mixins/particle_picks.rs` requests a collection only when enabled and the particle setting permits it. `visual_effects.rs` feeds the one batch to `src/visuality.rs`, preserves other listeners and uses the existing particle budget, atlas, interpolation and Polytone surface alignment. Changes to sampling, listener registration or private particle layout can omit or duplicate effects.
+
+**Request.** Add an optional immutable display-pick batch with a world query interface, weather, local fluid surface and particle budget. Let providers request a surface-oriented sprite without reaching into another built-in particle type. Verify that particles set to minimal remain minimal.
+
+### R03 · Conditional food model layering — confirmed scope boundary
+
+**Affected.** Eating Animation, custom foods and resource-pack item definitions. See `vocab/hooks/item_model_property.rs`, `register_range_select_item_model_property.rs`, `game/native_hooks/item_model_property.rs::native_item_model_property` and `game/interface/item_draw.rs`.
+
+**Evidence.** Namespaced model properties can be evaluated on an owned stack. They only run for a definition that references them. They do not attach an eating sequence to every arbitrary food model. A higher-priority pack may replace the item definition and never reference this property.
+
+**Workaround and risk.** **Mod** `src/lib.rs::item_model_property`, category preferences in `src/features.rs` and staged assets cover the original 43 food definitions. The animation uses native consumption state and timing. New items, replacement models, multi-stage use or an overriding pack can need a matching definition. A missing drawing for a food outside that set is not evidence of a broken property hook.
+
+**Request.** Expose an optional item-use presentation decorator after model resolution. Include the resolved model, remaining and total use time, hand, render context and stack identity. Allow a mod to abstain without overriding custom art.
+
+### R04 · Dynamic light candidates — confirmed interception gap
+
+**Affected.** Sodium Dynamic Lights. See `game/interface/dynamic_lights.rs::gather_dynamic_lights`, `vocab/hooks/light_emission.rs` and **mod** `src/mixins/light_filters.rs`.
+
+**Evidence.** The dynamic block light-emission callback concerns a declared block and world light emission. The client renderer instead assembles temporary light candidates from held items, burning entities and other effects. A single native master option does not express independent source, underwater, TNT, creeper, range or intensity filters.
+
+**Workaround and risk.** The existing mod filters a candidate iterator, adds allowed transient sources and calls native `dynamic_light::select_iter`. It defers to native collection when no custom filter is needed. This depends on the shape, meaning and ordering of the renderer's source records. A new source or selection rule could be skipped. No world-light propagation or engine changes were made.
+
+**Request.** Add a bounded client candidate extension and filtering stage before native ranking. Include source kind, stable entity ID if present, position, intensity and water state. Let the host retain ranking, capping and upload.
+
+### R05 · Per-type visibility and transitions between visibility policies — confirmed, historical
+
+**Affected.** BBE, More Culling and selected Sodium-style controls. See `game/blocks/piston_carry_state.rs::live_block_entity_render`, `client/game.rs::start_scene_occlusion`, `game/world/world_update.rs::advance_chunk_streaming`, `vocab/hooks/block_entity_render_bounding_box.rs` and H01.
+
+**Evidence.** A mod block entity can advertise its own draw bounds. That does not supply a per-type distance decision for every stock live block entity. Cave visibility and deferred streaming are distinct decisions. Changing only one can leave previously hidden meshes deferred. The scene hook is absent from the earlier manifests.
+
+**Workaround and risk.** Existing **mod** `block_limits` gates the live draw decision by eye distance. `cave_visibility` wakes hidden meshes and `cave_defer` follows the same preference. Native mesh and occlusion logic remain in charge. These sites do not cover every static face, item frame, leaf, block animation or cache represented in the Java menus. A different upload path or changed visibility state machine could leave a mismatched policy.
+
+**Request.** Expose stock block-entity eligibility with state, type, bounds, distance and default answer. Add a host-owned reversible visibility setting with cache invalidation and readiness reporting. Keep the normal path unchanged unless an extension is enabled.
+
+### R06 · Pre-bake controls and partial Java renderer coverage — confirmed boundary, historical
+
+**Affected.** The custom-client prototype versus the reduced standalone port, including Sodium Shadowy Path Blocks, parts of Sodium Extra, BBE and More Culling, and Panini resolution choices. See `game/interface/render_settings.rs::apply_settings`, `vocab/hooks/client_options.rs`, `register_face_sprite_pickers.rs`, `register_runtime_sprites.rs` and **mod** `src/catalog.rs`.
+
+**Evidence.** A face sprite picker can change an eligible sprite on a worker. It cannot by itself change the face's lighting, depth, ambient occlusion or mesh classification. Supplying a static sprite is a different operation again. Native worker and renderer options have their own units and supported ranges. A Java menu label, a custom-client implementation or a saved preference is not a proof of a standalone effect.
+
+**Workaround and risk.** Keep supported native settings and explicit mappings. The historical standalone release did not include the path-block shading port. The earlier plan limited optional Panini scaling to the native 100–200% range. The current `g.resolutionScale` control does not establish that a Panini projection ships. The range was a project decision. No new work on Sodium, optimization integrations or Distant Horizons is included here. Private renderer edits would be hard to port and could change visual quality.
+
+**Request.** Publish a capability table for render options, including whether a setting is runtime, requires a rebuild or is unavailable. Where safe, expose a narrow immutable face-shading input and optional per-face override with an explicit section invalidation contract. Keep lighting, meshing and culling host-owned.
+
+## Suspected gaps and outstanding verification
+
+The following items describe uncertainties. Check for an existing supported route first. They are not prerequisites for shipping an unrelated fix.
+
+### S01 · Missing-mod warning and client-only packages — suspected
+
+**Affected.** Existing saves opened after the earlier native rebuild failed. See `horizon-mod.toml` and `src/soul.rs` in the mod, `game/world/world_session.rs::title_action` and the launcher's native build and world compatibility checks.
+
+**Evidence.** The launcher warned about permanent block or content loss if a world was opened without this package. The warning was not tested by opening the save. The package contains presentation integrations and can also contribute server-side data. The presence of a package ID alone does not prove which world records rely on it. It has not been established that the warning is a false positive.
+
+**Workaround and risk.** Keep the matching package and its previous native build, verify the launcher selection and leave a dependent save closed on warning. Never silence this check or mark the entire package cosmetic by inference. A stale or incomplete manifest can otherwise cause irreversible loss.
+
+**Request and check.** Compare world dependency records for a minimal UI-only test mod and a disposable test mod with persistent content. Report the exact registry namespace, record type and version that requires a package. Provide separate flags for client-only presentation, reloadable data and persistent world content with conservative defaults.
+
+### S02 · Client window identity and rollback of staged state — suspected
+
+**Affected.** EMF/ETF rule tables, Atlas memory, mounted HUD, chat and motion when multiple views coexist or a reload fails. See `game/interface/client_reload/mod.rs::apply_client_reload`, `game/world/packs/mod.rs`, `game/native_hooks/shared.rs`, **mod** `src/entity_rules.rs::install`, `src/mount_hud.rs` and `src/motion.rs`.
+
+**Evidence.** Some mod state is thread-local or process-wide, while Horizon resources and HUD passes belong to a window. Successful single-window reloads were verified. Cross-window contamination and failed reload rollback were not reproduced. A mod cache design flaw and host lifecycle coverage must be evaluated separately.
+
+**Workaround and risk.** The mod bounds caches, checks entity identity and resets state on known lifecycle transitions. Thread reuse, a failed prepare and a later successful publication could still mismatch a state snapshot and the screen consuming it.
+
+**Request and check.** Identify a supported opaque view/session token and a last-successful resource generation. If unavailable, attach both to load, apply, abort, close and draw events. Simulate one failed staged reload and verify the previous generation stays in use. Check two independent views without real saves.
+
+### S03 · Automation coverage of physical modifiers — suspected tool limitation, historical
+
+**Affected.** Shulker tooltip full-preview input, InvMove and drag gestures. See the control client and `vocab/hooks/container_mouse_input_pre.rs`, `screen_key_pressed_pre.rs`, `screen_key_released_pre.rs` and `game/blocks/stations/tooltip.rs::draw_item_tooltip`.
+
+**Evidence.** An older isolated December 29 fixture mapped Shift to Alt to exercise a full tooltip preview. That proved the drawing path in that fixture. It did not prove a physical Alt event or show that the actual game lacked Alt support. The substitution is absent from the delivered mod.
+
+**Workaround and risk.** Keep synthetic and physical-input evidence separate. The prior shortcut could mask an input-routing defect. Nothing should remap a user's real keys as a test aid.
+
+**Request and check.** Check the installed control client's key vocabulary, left and right modifiers, chord lifetime and cancellation on focus loss. If coverage is absent, add distinct press, hold, release and an observed-event echo for functional tests.
+
+## Native target index
+
+These are working call sites used by the standalone mod. Each file is in the pinned Horizon checkout. The selector, binding and ordinal in **mod** `horizon-mod.toml` are part of the compatibility contract. Names in the first column are local mixin IDs. A row documents the current attachment point and does not by itself indicate a defect.
+
+| Mod mixin | Current upstream file and line | Target | Injection and selection | Mod source |
+| --- | --- | --- | --- | --- |
+| `controls` | `crates/horizon-client/src/game.rs:9146` | `render_frame` | `HEAD` | `src/mixins/controls.rs` |
+| `menu_overlay` | `crates/horizon-client/src/game.rs:9146` | `render_frame` | `AFTER_CALL self.render_with [ordinal 0]` | `src/mixins/overlay.rs` |
+| `layer_body` | `crates/horizon-client/src/game/network/remote/skins.rs:216` | `skin_3d_model_body` | `HEAD` | `src/mixins/skin.rs` |
+| `sleeve` | `crates/horizon-client/src/game/interface/frame_geometry.rs:170` | `first_person_arm` | `BEFORE_CALL horizon_client::mobs::render_model [ordinal 0]` | `src/mixins/sleeve.rs` |
+| `animatica` | `crates/horizon-client/src/game/interface/client_reload/runtime_sprites.rs:18` | `stage_runtime_sprites` | `HEAD` | `src/mixins/animatica.rs` |
+| `ease_start` | `crates/horizon-client/src/game/native_hooks/shared.rs:1375` | `screen_render_begin` | `HEAD` | `src/mixins/ease_start.rs` |
+| `ease_finish` | `crates/horizon-client/src/game/native_hooks/shared.rs:1390` | `screen_render_end` | `AFTER_CALL self.native_screen_render_post [ordinal 0]` | `src/mixins/ease_finish.rs` |
+| `message_start` | `crates/horizon-client/src/game/interface/chat.rs:2075` | `draw_chat` | `BEFORE_CALL self.ui.chat.draw_at [ordinal 0]` | `src/mixins/message_start.rs` |
+| `message_finish` | `crates/horizon-client/src/game/interface/chat.rs:2075` | `draw_chat` | `AFTER_CALL self.ui.chat.draw_at [ordinal 0]` | `src/mixins/message_finish.rs` |
+| `chat_input_start` | `crates/horizon-client/src/game/interface/chat.rs:2198` | `draw_chat_screen` | `BEFORE_CALL horizon_client::screen_draw::paint [ordinal 0] [require 2]` | `src/mixins/chat_input_start.rs` |
+| `chat_input_finish` | `crates/horizon-client/src/game/interface/chat.rs:2198` | `draw_chat_screen` | `AFTER_CALL horizon_client::screen_draw::paint [ordinal 0] [require 2]` | `src/mixins/chat_input_finish.rs` |
+| `name_icons` | `crates/horizon-client-render/src/chat.rs:787` | `add_lines` | `MODIFY_EXPRESSION_VALUE self.message_text(message) [ordinal 0]` | `src/mixins/name_icons.rs` |
+| `swap_icon` | `crates/horizon-client/src/game/interface/inventory_slots.rs:25` | `draw_item_icon` | `HEAD` | `src/mixins/swap_icon.rs` |
+| `swap_count` | `crates/horizon-client/src/game/interface/inventory_slots.rs:126` | `draw_item_decorations` | `AFTER_CALL self.native_item_decorations [ordinal 0]` | `src/mixins/swap_count.rs` |
+| `box_tooltip` | `crates/horizon-client/src/game/blocks/stations/tooltip.rs:238` | `draw_item_tooltip` | `HEAD` | `src/mixins/box_tooltip.rs` |
+| `particle_picks` | `crates/horizon-client/src/game/interface/render_tick.rs:766` | `tick_particle_spawns` | `BEFORE_CALL animate_tick [ordinal 0]` | `src/mixins/particle_picks.rs` |
+| `visual_effects` | `crates/horizon-client/src/game/native_hooks/block_animate_tick.rs:18` | `fire_block_animate_picks` | `HEAD` | `src/mixins/visual_effects.rs` |
+| `list_wheel` | `crates/horizon-client/src/game/native_hooks/base.rs:1367` | `native_screen_mouse_scrolled_pre` | `AFTER_CALL self.fire_screen_mouse_scrolled_pre [ordinal 0]` | `src/mixins/list_wheel.rs` |
+| `hotbar_outline` | `crates/horizon-client/src/game/native_hooks/base.rs:751` | `native_gui_layer_post` | `HEAD` | `src/mixins/hotbar_outline.rs` |
+| `grass_change` | `crates/horizon-client/src/game/interface/render_settings.rs:191` | `apply_settings` | `MODIFY_EXPRESSION_VALUE s.better_grass_mode() [ordinal 0]` | `src/mixins/grass_change.rs` |
+| `grass_apply` | `crates/horizon-client/src/game/interface/render_settings.rs:191` | `apply_settings` | `MODIFY_EXPRESSION_VALUE self.settings.better_grass_mode() [ordinal 0]` | `src/mixins/grass_apply.rs` |
+| `reset_mouse` | `crates/horizon-client/src/game/interface/options.rs:451` | `options_mouse` | `HEAD` | `src/mixins/reset_mouse.rs` |
+| `reset_key` | `crates/horizon-client/src/game/interface/options.rs:505` | `options_key` | `HEAD` | `src/mixins/reset_key.rs` |
+| `pause_row` | `crates/horizon-client/src/game/interface/screens.rs:410` | `pause_layout_for` | `MODIFY_EXPRESSION_VALUE pause_icons(w, h, inputs.links, inputs.additions, &inputs.rows,) [ordinal 0]` | `src/mixins/pause_row.rs` |
+| `effect_hud` | `crates/horizon-client/src/game/items/potions.rs:3302` | `draw_effect_icons` | `AFTER_CALL hud_layout::paint [ordinal 0]` | `src/mixins/effect_hud.rs` |
+| `effect_inventory` | `crates/horizon-client/src/game/items/potions.rs:3318` | `draw_inventory_effects` | `HEAD` | `src/mixins/effect_inventory.rs` |
+| `history_default` | `crates/horizon-client-render/src/chat.rs:736` | `push_message` | `HEAD` | `src/mixins/history_default.rs` |
+| `inventory_movement` | `crates/horizon-client/src/game/native_hooks/movement_input.rs:15` | `mod_movement_keys` | `HEAD` | `src/mixins/inventory_movement.rs` |
+| `inventory_background` | `crates/horizon-client/src/game/interface/screen_backgrounds.rs:133` | `render_transparent_background` | `HEAD` | `src/mixins/inventory_background.rs` |
+| `world_removal` | `crates/horizon-client/src/game/native_hooks/shared.rs:280` | `decide_screen` | `HEAD` | `src/mixins/world_removal.rs` |
+| `shared_repository` | `crates/horizon-client/src/game/modding/pack_finders/mod.rs:158` | `data_packs` | `RETURN` | `src/mixins/shared_repository.rs` |
+| `shared_picker` | `crates/horizon-client/src/game/world/world_session.rs:37` | `title_action` | `MODIFY_ARG self.ui.options.open_data_packs [ordinal 0]` | `src/mixins/shared_picker.rs` |
+| `save_in_background` | `crates/horizon-client/src/game/world/saving.rs:453` | `poll_closing_save` | `HEAD` | `src/mixins/save_in_background.rs` |
+| `saving_singleplayer` | `crates/horizon-client/src/game/network/remote/connection.rs:919` | `leave_server_with` | `MODIFY_VARIABLE single_player LOAD [ordinal 0] [require 3]` | `src/mixins/saving_singleplayer.rs` |
+| `wait_before_quit` | `crates/horizon-client/src/game/world/saving.rs:320` | `begin_closing_save` | `HEAD` | `src/mixins/wait_before_quit.rs` |
+| `wait_before_play` | `crates/horizon-client/src/game/world/world_session.rs:37` | `title_action` | `HEAD` | `src/mixins/wait_before_play.rs` |
+| `advancement_card` | `crates/horizon-client/src/game/interface/advancements/mod.rs:3552` | `draw_toast` | `HEAD` | `src/mixins/advancement_card.rs` |
+| `advancement_chime` | `crates/horizon-client/src/game/interface/advancements/mod.rs:3541` | `add_advancement_toast` | `BEFORE_CALL self.adv.toasts.push_back [ordinal 0]` | `src/mixins/advancement_chime.rs` |
+| `stat_panel` | `crates/horizon-client/src/game/interface/stats_screen.rs:431` | `draw_stats` | `HEAD` | `src/mixins/stat_panel.rs` |
+| `advancement_tree` | `crates/horizon-client/src/game/interface/advancements_screen.rs:353` | `draw_advancements` | `HEAD` | `src/mixins/advancement_tree.rs` |
+| `tree_mouse` | `crates/horizon-client/src/game/interface/advancements_screen.rs:792` | `advancements_mouse` | `HEAD` | `src/mixins/tree_mouse.rs` |
+| `tree_drag` | `crates/horizon-client/src/game/interface/advancements_screen.rs:292` | `adv_scroll_by` | `HEAD` | `src/mixins/tree_drag.rs` |
+| `tree_zoom` | `crates/horizon-client/src/game/interface/advancements_screen.rs:854` | `advancements_scroll` | `HEAD` | `src/mixins/tree_zoom.rs` |
+| `blue_mob` | `crates/horizon-client/src/game/interface/frame_geometry.rs:735` | `mob_flame_geometry` | `WRAP_OPERATION horizon_client::fire_render::flames [ordinal 0]` | `src/mixins/blue_mob.rs` |
+| `blue_player` | `crates/horizon-client/src/game/interface/frame_geometry.rs:785` | `own_player_flame_geometry` | `WRAP_OPERATION horizon_client::fire_render::flames [ordinal 0]` | `src/mixins/blue_player.rs` |
+| `blue_drop` | `crates/horizon-client/src/game/interface/item_draw.rs:1017` | `dropped_item_flames` | `WRAP_OPERATION horizon_client::fire_render::flames [ordinal 0]` | `src/mixins/blue_drop.rs` |
+| `blue_preview` | `crates/horizon-client/src/game/interface/perspective.rs:2081` | `player_preview_quads_no_cull` | `WRAP_OPERATION horizon_client::fire_render::flames [ordinal 0]` | `src/mixins/blue_preview.rs` |
+| `blue_screen` | `crates/horizon-client-render/src/screen_effects.rs:244` | `build` | `MODIFY_EXPRESSION_VALUE sprite("block/fire_1") [ordinal 0]` | `src/mixins/blue_screen.rs` |
+| `blue_projectile0` | `crates/horizon-client/src/game/mobs/creatures/mod.rs:485` | `flame_geometry` | `MODIFY_EXPRESSION_VALUE atlas.sprites.get("block/fire_0").copied() [ordinal 0]` | `src/mixins/blue_projectile0.rs` |
+| `blue_projectile1` | `crates/horizon-client/src/game/mobs/creatures/mod.rs:485` | `flame_geometry` | `MODIFY_EXPRESSION_VALUE atlas.sprites.get("block/fire_1").copied() [ordinal 0]` | `src/mixins/blue_projectile1.rs` |
+| `soul_bow` | `crates/horizon-client/src/game/items/projectile_spawned.rs:141` | `on_projectile_spawned` | `HEAD` | `src/mixins/soul_bow.rs` |
+| `light_filters` | `crates/horizon-client/src/game/interface/dynamic_lights.rs:116` | `gather_dynamic_lights` | `HEAD` | `src/mixins/light_filters.rs` |
+| `readable_debug` | `crates/horizon-client/src/game/interface/debug_keys.rs:379` | `draw_debug_overlay_under` | `HEAD` | `src/mixins/readable_debug.rs` |
+| `f3_key` | `crates/horizon-client/src/game/interface/debug_keys.rs:130` | `debug_key` | `HEAD` | `src/mixins/f3_key.rs` |
+| `f3_crosshair` | `crates/horizon-client/src/game/interface/debug_keys.rs:711` | `debug_crosshair` | `HEAD` | `src/mixins/f3_crosshair.rs` |
+| `f3_bossbar` | `crates/horizon-client/src/game/mobs/dragon.rs:4287` | `draw_boss_bars` | `HEAD` | `src/mixins/f3_bossbar.rs` |
+| `f3_sidebar` | `crates/horizon-client/src/game/interface/scoreboard/mod.rs:1094` | `draw_scoreboard` | `HEAD` | `src/mixins/f3_sidebar.rs` |
+| `block_limits` | `crates/horizon-client/src/game/blocks/piston_carry_state.rs:89` | `live_block_entity_render` | `HEAD` | `src/mixins/block_limits.rs` |
+| `cave_visibility` | `crates/horizon-client/src/game.rs:9759` | `start_scene_occlusion` | `HEAD` | `src/mixins/cave_visibility.rs` |
+| `cave_defer` | `crates/horizon-client/src/game/world/world_update.rs:510` | `advance_chunk_streaming` | `MODIFY_EXPRESSION_VALUE self.cave_culling_decides() [ordinal 0]` | `src/mixins/cave_defer.rs` |
+| `debug_sample` | `crates/horizon-client/src/game/interface/debug_lines.rs:705` | `server_debug_lines` | `HEAD` | `src/mixins/debug_sample.rs` |
+| `atlas_key` | `crates/horizon-client/src/game/native_hooks/input_key.rs:4` | `native_input_key` | `HEAD` | `src/atlas/key.rs` |
+| `atlas_hud` | `crates/horizon-client/src/game/native_hooks/render_gui_post.rs:5` | `native_render_gui_post` | `HEAD` | `src/atlas/hud.rs` |
+| `atlas_screen` | `crates/horizon-client/src/game/native_hooks/base.rs:1261` | `native_screen_render_post` | `HEAD` | `src/atlas/screen.rs` |
+| `atlas_mouse` | `crates/horizon-client/src/game/native_hooks/base.rs:1282` | `native_screen_mouse_button_pressed_pre` | `HEAD` | `src/atlas/mouse.rs` |
+| `atlas_release` | `crates/horizon-client/src/game/native_hooks/base.rs:1310` | `native_screen_mouse_button_released_pre` | `HEAD` | `src/atlas/release.rs` |
+| `atlas_drag` | `crates/horizon-client/src/game/native_hooks/base.rs:1331` | `native_screen_mouse_dragged_pre` | `HEAD` | `src/atlas/drag.rs` |
+| `atlas_scroll` | `crates/horizon-client/src/game/native_hooks/base.rs:1367` | `native_screen_mouse_scrolled_pre` | `HEAD` | `src/atlas/scroll.rs` |
+| `atlas_keys` | `crates/horizon-client/src/game/native_hooks/base.rs:1398` | `native_screen_key_pressed_pre` | `HEAD` | `src/atlas/keys.rs` |
+| `atlas_chars` | `crates/horizon-client/src/game/native_hooks/base.rs:1440` | `native_screen_char_typed_pre` | `HEAD` | `src/atlas/chars.rs` |
+| `atlas_camera` | `crates/horizon-client/src/game/native_hooks/shared.rs:4732` | `native_camera_pose_now` | `RETURN` | `src/atlas/camera.rs` |
+| `mount_message` | `crates/horizon-client/src/game/native_hooks/base.rs:724` | `native_gui_layer_pre` | `HEAD` | `src/mixins/mount_message.rs` |
+| `swing_observe` | `crates/horizon-client/src/game/world/far_terrain_edits.rs:4` | `observe_light_edits` | `HEAD` | `src/mixins/swing_observe.rs` |
+| `swing_stream` | `crates/horizon-client/src/game/world/world_update.rs:399` | `update_world` | `MODIFY_EXPRESSION_VALUE self.advance_chunk_streaming() [ordinal 0]` | `src/mixins/swing_stream.rs` |
+| `swing_immediate` | `crates/horizon-client/src/game/world/world_update.rs:1233` | `flush_immediate_meshes` | `MODIFY_EXPRESSION_VALUE self.streaming.mesh_immediate(&mut self.world, mode, &nearby) [ordinal 0]` | `src/mixins/swing_immediate.rs` |
+| `swing_draw` | `crates/horizon-client/src/game/blocks/moving_pistons.rs:9` | `moving_piston_geometry` | `HEAD` | `src/mixins/swing_draw.rs` |
+| `entity_rule_matches` | `crates/horizon-client/src/game/interface/random_textures.rs:12` | `tick_random_textures` | `MODIFY_EXPRESSION_VALUE m.random_textures.due(&textures, id) [ordinal 0]` | `src/mixins/entity_rule_matches.rs` |
+| `local_entity_flags` | `crates/horizon-client/src/game/network/lan/mob_states.rs:76` | `state` | `HEAD` | `src/mixins/local_entity_flags.rs` |
